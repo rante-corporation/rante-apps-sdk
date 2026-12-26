@@ -1,4 +1,4 @@
-// Type definitions for @rante/sdk 0.1.0 (rante-sdk.js).
+// Type definitions for @rante/sdk 0.2.0 (rante-sdk.js).
 
 export type RantePermission =
   | 'user.read'
@@ -85,7 +85,10 @@ export interface RanteEvents {
 }
 
 export interface RanteClient {
-  /** Connects to the Rante host. Call it once, before anything else; later calls return the same promise. */
+  /**
+   * Connects to the Rante host. Call it once, before anything else; later calls return the same promise. In a bundle
+   * app, the hello carries the ?rante_frame= token of the address the page was loaded from (read when the SDK loaded).
+   */
   init(options?: RanteInitOptions): Promise<RanteHostInfo>;
   isConnected(): boolean;
   getHostInfo(): RanteHostInfo | null;

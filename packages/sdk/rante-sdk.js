@@ -1,6 +1,8 @@
-/*! Rante Apps SDK 0.1.0 - https://github.com/rante-corporation/rante-apps-sdk - MIT License
+/*! Rante Apps SDK 0.2.0 - https://github.com/rante-corporation/rante-apps-sdk - MIT License
  * Talks to the Rante host page from inside an app's iframe, over postMessage and a private MessageChannel.
  * Plain ES2019, no dependencies, no build step. Protocol: docs/protocol.md.
+ * A bundle app's page is opened with ?rante_frame=<token>; the SDK reads it when this file runs and sends it in its
+ * hello, which is how Rante knows the page is the one it framed (docs/protocol.md, "Bundle apps").
  *
  *   const host = await Rante.init();              // connect to Rante (portal.rante.com)
  *   const user = await Rante.getUser();            // needs the "user.read" permission
@@ -27,9 +29,10 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  var VERSION = '0.1.0';
+  var VERSION = '0.2.0';
   var PROTOCOL_VERSION = 1;
   var DEFAULT_HOST_ORIGINS = ['https://portal.rante.com'];
+  var FRAME_PARAM = 'rante_frame';
   var HELLO_INTERVAL_MS = 250;
   var DEFAULT_CONNECT_TIMEOUT_MS = 10000;
   var DEFAULT_REQUEST_TIMEOUT_MS = 15000;
@@ -95,6 +98,23 @@
     return out;
   }
 
+  /**
+   * The frame token in a page address's query (location.search): the value of its first rante_frame parameter, decoded
+   * the way URLSearchParams decodes it, or undefined when there is none or it is empty. Rante opens a bundle app's page
+   * at https://{app}.gallerycdn.rante.com/{version}/{entryPoint}?rante_frame=<token> and accepts the app's hello only
+   * with that token; external apps have none.
+   */
+  function readFrameToken(search) {
+    if (typeof search !== 'string' || search.length === 0 || typeof URLSearchParams !== 'function') return undefined;
+    var value;
+    try {
+      value = new URLSearchParams(search).get(FRAME_PARAM);
+    } catch (err) {
+      return undefined;
+    }
+    return typeof value === 'string' && value.length > 0 ? value : undefined;
+  }
+
   /** Reads the connect message into a plain, well-typed object. */
   function readConnectInfo(data) {
     var host = isObject(data.host) ? data.host : {};
@@ -128,6 +148,14 @@
    * for tests and for unusual set-ups.
    */
   function create(win) {
+    // Read now (for the global Rante: when this file runs), before app code can rewrite the address with
+    // history.replaceState; the hello of every init() then carries the token of the address Rante loaded.
+    var frameToken;
+    try {
+      frameToken = win && win.location ? readFrameToken(win.location.search) : undefined;
+    } catch (err) {
+      frameToken = undefined;
+    }
     var state = {
       status: 'idle',          // idle -> connecting -> connected | failed
       initPromise: null,
@@ -223,6 +251,7 @@
         function sayHello() {
           var hello = { rante: PROTOCOL_VERSION, type: 'hello', sdk: VERSION, nonce: nonce };
           if (typeof options.appId === 'string') hello.appId = options.appId;
+          if (frameToken !== undefined) hello.frame = frameToken;
           for (var i = 0; i < hostOrigins.length; i++) {
             try {
               win.parent.postMessage(hello, hostOrigins[i]);
@@ -503,7 +532,9 @@
     internals: {
       DEFAULT_HOST_ORIGINS: DEFAULT_HOST_ORIGINS,
       HELLO_INTERVAL_MS: HELLO_INTERVAL_MS,
+      FRAME_PARAM: FRAME_PARAM,
       normalizeHostOrigins: normalizeHostOrigins,
+      readFrameToken: readFrameToken,
       readConnectInfo: readConnectInfo,
       randomId: randomId
     }

@@ -69,15 +69,23 @@ Errors are `RanteError` objects with a `code`: `not_in_host`, `not_connected`, `
 
 - **Bundle apps** (served from `gallerycdn.rante.com`) run in an opaque origin: no cookies, `localStorage`,
   IndexedDB or workers, and routing must use the URL hash. See [the security model](../../docs/security.md).
+- Rante opens a bundle app's page at `?rante_frame=<token>`. The SDK reads the token when `rante-sdk.js` loads and
+  sends it with its hello; load the SDK before code that rewrites the address. Links between your own pages must keep
+  `?rante_frame=<the same token>`, and stop working once it expires (after at most 600 seconds; a reload of the app
+  gets a new one). See [the protocol](../../docs/protocol.md#bundle-apps).
 - **External apps** are third-party frames: browsers block or partition their cookies. Use `getAccessToken()`.
 - The SDK talks only to `https://portal.rante.com`. Outside Rante, `init()` fails with `not_in_host` (no parent
   frame) or `timeout`.
 
 ## Host bridge
 
-`@rante/sdk/host` (`rante-host.js`) is the other side of the protocol: the code Rante's pages use to answer apps.
-It is published so the protocol can be read and tested end to end; apps do not need it.
+`@rante/sdk/host` (`rante-host.js`) is the other side of the protocol: the reference for the code Rante's pages use
+to answer apps. It is published so the protocol can be read and tested end to end; apps do not need it.
 
 ```js
-import { createBridge, frameAttributes } from '@rante/sdk/host';
+import { createBridge, createBundleBridge, bundleFrameTarget, frameAttributes } from '@rante/sdk/host';
 ```
+
+`createBridge` answers an external app on its own origin. `createBundleBridge` answers a bundle app for one frame
+load: `bundleFrameTarget` first checks the gallery address and its `rante_frame` token, and the bridge then accepts a
+hello only from its iframe, with the origin `"null"` and that token, and answers with the target `"*"`.

@@ -1,14 +1,26 @@
-/*! Rante Apps host bridge 0.1.0 - https://github.com/rante-corporation/rante-apps-sdk - MIT License
+/*! Rante Apps host bridge 0.2.0 - https://github.com/rante-corporation/rante-apps-sdk - MIT License
  * The host side of the Rante Apps protocol (docs/protocol.md): the page that embeds an app's iframe answers the app's
- * requests here. This is the reference implementation Rante's own pages use, and what the SDK is tested against.
+ * requests here. This is the reference implementation Rante's own pages follow, and what the SDK is tested against.
  * Every request is checked against the permissions the tenant granted, whatever the app claims.
  *
+ * External app (on its own https origin):
+ *
  *   const bridge = RanteHost.createBridge({
- *     window, frame: iframeElement, appOrigin: 'https://<label>.gallerycdn.rante.com',
+ *     window, frame: iframeElement, appOrigin: 'https://app.example.com',
  *     app: { id, version }, permissions: ['user.read'], host: { name: 'portal' },
  *     handlers: { 'context.get': () => ({ user: {...}, tenant: {...} }) },
  *     onEvent: (type, detail) => { ... }   // connected, ready, resize, title, rejected
  *   });
+ *
+ * Bundle app (served by the Rante Gallery, https://{app}.gallerycdn.rante.com, in an opaque origin):
+ *
+ *   const target = RanteHost.bundleFrameTarget({ appId, version, frameUrl, frameToken });
+ *   if (target.problem) return showCannotOpen();
+ *   const bridge = RanteHost.createBundleBridge({
+ *     window, frame: iframeElement, src: target.src, frameToken: target.frameToken,
+ *     app: { id: appId, version }, permissions: ['user.read'], host: { name: 'portal' }, handlers, onEvent
+ *   });
+ *   iframeElement.src = target.src;
  */
 (function (root, factory) {
   'use strict';
@@ -18,12 +30,28 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  var VERSION = '0.1.0';
+  var VERSION = '0.2.0';
   var PROTOCOL_VERSION = 1;
   var APP_ORIGIN = /^https:\/\/[a-z0-9.-]+(:\d{1,5})?$/;
   var DEV_APP_ORIGIN = /^http:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?$/;
   var ERROR_CODES = ['permission_denied', 'not_supported', 'invalid_request', 'rate_limited', 'unavailable', 'host_error'];
   var NOTIFICATION_KINDS = ['info', 'success', 'warning', 'error'];
+
+  /** Bundle apps: the gallery's host names, the AppId format, the version path segment and the query parameter. */
+  var GALLERY_HOST_SUFFIX = 'gallerycdn.rante.com';
+  var GUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+  var GALLERY_VERSION = /^[0-9A-Za-z.+-]{1,64}$/;
+  var FRAME_PARAM = 'rante_frame';
+  /** The origin a sandboxed document without allow-same-origin posts from. */
+  var OPAQUE_ORIGIN = 'null';
+
+  /**
+   * The frame's sandbox. A frame's effective sandbox is the intersection of these flags and the sandbox in the
+   * document's own Content-Security-Policy, so a bundle frame asks for exactly the flags the gallery serves: never
+   * allow-same-origin, never allow-popups-to-escape-sandbox, never top navigation.
+   */
+  var BUNDLE_SANDBOX = ['allow-scripts', 'allow-forms', 'allow-popups', 'allow-modals', 'allow-downloads'];
+  var EXTERNAL_SANDBOX = ['allow-scripts', 'allow-same-origin', 'allow-forms', 'allow-popups', 'allow-popups-to-escape-sandbox', 'allow-downloads'];
 
   /** Which permission each method needs. Methods not listed here need none. */
   var METHOD_SCOPES = {
@@ -42,6 +70,51 @@
     var err = new Error(message);
     err.code = code;
     return err;
+  }
+
+  function parseUrl(value) {
+    if (typeof value !== 'string' || typeof URL !== 'function') return null;
+    try {
+      return new URL(value);
+    } catch (err) {
+      return null;
+    }
+  }
+
+  /** A bundle app's gallery label: its AppId as 32 lower-case hex digits, or null when the AppId is not a GUID. */
+  function galleryLabel(appId) {
+    return typeof appId === 'string' && GUID.test(appId) ? appId.replace(/-/g, '').toLowerCase() : null;
+  }
+
+  /** https://{label}.gallerycdn.rante.com, computed from the AppId alone, or null when the AppId is not a GUID. */
+  function galleryOrigin(appId) {
+    var label = galleryLabel(appId);
+    return label ? 'https://' + label + '.' + GALLERY_HOST_SUFFIX : null;
+  }
+
+  /**
+   * Checks the address a host is about to load for a bundle app. The origin is computed from the AppId, never taken
+   * from the address; the path must start with /{version}/; the query must be exactly rante_frame=<frameToken>.
+   * @param {{appId: string, version: string, frameUrl: string, frameToken: string, entryOrigin?: string}} options
+   * @returns {{src: string, appOrigin: string, frameToken: string} | {problem: string}} the address to load, or why
+   *   it must not be framed: frame_url, frame_origin or frame_token.
+   */
+  function bundleFrameTarget(options) {
+    options = isObject(options) ? options : {};
+    var url = parseUrl(options.frameUrl);
+    if (!url || url.protocol !== 'https:' || url.username || url.password) return { problem: 'frame_url' };
+    var origin = galleryOrigin(options.appId);
+    if (!origin || url.origin !== origin) return { problem: 'frame_origin' };
+    if (options.entryOrigin && options.entryOrigin !== origin) return { problem: 'frame_origin' };
+    var version = typeof options.version === 'string' ? options.version : '';
+    if (!GALLERY_VERSION.test(version) || version === '.' || version === '..' || url.pathname.indexOf('/' + version + '/') !== 0) {
+      return { problem: 'frame_url' };
+    }
+    var token = typeof options.frameToken === 'string' ? options.frameToken : '';
+    var params = [];
+    url.searchParams.forEach(function (value, name) { params.push([name, value]); });
+    if (!token || params.length !== 1 || params[0][0] !== FRAME_PARAM || params[0][1] !== token) return { problem: 'frame_token' };
+    return { src: url.href, appOrigin: origin, frameToken: token };
   }
 
   /** Validates a request's params. Returns an error message, or null when they are acceptable. */
@@ -84,19 +157,51 @@
   }
 
   /**
-   * Connects the host page to one app iframe.
+   * Connects the host page to one app iframe for an external app, on the app's own origin.
    * @param {object} options see the header comment and rante-host.d.ts
    */
   function createBridge(options) {
     if (!isObject(options)) throw new TypeError('createBridge needs options.');
-    var win = options.window;
-    var frame = options.frame;
+    checkFrameOptions(options);
     var appOrigin = options.appOrigin;
-    if (!win || typeof win.addEventListener !== 'function') throw new TypeError('options.window must be the host window.');
-    if (!frame) throw new TypeError('options.frame must be the app iframe (or an object with contentWindow).');
     if (typeof appOrigin !== 'string' || !(APP_ORIGIN.test(appOrigin) || (options.allowDevelopmentOrigin && DEV_APP_ORIGIN.test(appOrigin)))) {
       throw new TypeError('options.appOrigin must be the app\'s exact origin, such as https://app.example.com.');
     }
+    return connectFrame(options, { bundle: false, appOrigin: appOrigin, frameToken: null });
+  }
+
+  /**
+   * Connects the host page to one bundle app's iframe for one frame load. The app's document has an opaque origin, so
+   * its hello counts only from this iframe's window, with origin "null" and the frame token of options.src; connect is
+   * then posted to that window with "*", the only target an opaque origin receives.
+   * @param {object} options see the header comment and rante-host.d.ts
+   */
+  function createBundleBridge(options) {
+    if (!isObject(options)) throw new TypeError('createBundleBridge needs options.');
+    checkFrameOptions(options);
+    var app = isObject(options.app) ? options.app : {};
+    if (!galleryOrigin(app.id)) throw new TypeError('options.app.id must be the app\'s AppId, a GUID.');
+    if (typeof options.frameToken !== 'string' || options.frameToken.length === 0) {
+      throw new TypeError('options.frameToken must be the frame token of this frame load.');
+    }
+    var target = bundleFrameTarget({ appId: app.id, version: app.version, frameUrl: options.src, frameToken: options.frameToken });
+    if (target.problem) {
+      throw new TypeError('options.src must be this app\'s gallery address for app.version, with ?' + FRAME_PARAM +
+        '=<frameToken> (' + target.problem + ').');
+    }
+    return connectFrame(options, { bundle: true, appOrigin: target.appOrigin, frameToken: target.frameToken });
+  }
+
+  function checkFrameOptions(options) {
+    var win = options.window;
+    if (!win || typeof win.addEventListener !== 'function') throw new TypeError('options.window must be the host window.');
+    if (!options.frame) throw new TypeError('options.frame must be the app iframe (or an object with contentWindow).');
+  }
+
+  /** The bridge itself; the caller has checked options.window, options.frame and the profile. */
+  function connectFrame(options, profile) {
+    var win = options.window;
+    var frame = options.frame;
     var MessageChannelImpl = options.MessageChannel || win.MessageChannel || (typeof MessageChannel !== 'undefined' ? MessageChannel : null);
     if (!MessageChannelImpl) throw new TypeError('MessageChannel is not available.');
 
@@ -109,6 +214,10 @@
     var now = typeof options.now === 'function' ? options.now : Date.now;
     var locale = typeof options.locale === 'string' ? options.locale : 'en-US';
     var theme = options.theme === 'dark' ? 'dark' : 'light';
+    // External: the hello comes from the app's origin and connect goes to it. Bundle: the hello comes from an opaque
+    // origin, so connect can only be posted with "*"; it still goes to this iframe's window and nowhere else.
+    var helloOrigin = profile.bundle ? OPAQUE_ORIGIN : profile.appOrigin;
+    var connectTarget = profile.bundle ? '*' : profile.appOrigin;
 
     var capabilities = FRAME_METHODS.concat(HANDLED_METHODS.filter(function (m) { return typeof handlers[m] === 'function'; }));
     var port = null;
@@ -212,12 +321,17 @@
 
     function onWindowMessage(event) {
       if (disposed || !event) return;
-      if (event.source !== frame.contentWindow || event.origin !== appOrigin) return;
+      if (event.source !== frame.contentWindow || event.origin !== helloOrigin) return;
       var data = event.data;
       if (!isObject(data) || data.rante !== PROTOCOL_VERSION || data.type !== 'hello') return;
       if (typeof data.nonce !== 'string' || data.nonce.length === 0 || data.nonce.length > 128) return;
       if (typeof data.appId === 'string' && typeof app.id === 'string' && data.appId.toLowerCase() !== app.id.toLowerCase()) {
         emit('rejected', { reason: 'app_mismatch', appId: data.appId });
+        return;
+      }
+      // A bundle page proves it is the document the gallery served for this frame load: only it knows the token.
+      if (profile.bundle && data.frame !== profile.frameToken) {
+        emit('rejected', { reason: 'frame_token' });
         return;
       }
       // Each page load says hello again: the previous connection is replaced.
@@ -236,7 +350,7 @@
         capabilities: capabilities.slice(),
         locale: locale,
         theme: theme
-      }, appOrigin, [channel.port2]);
+      }, connectTarget, [channel.port2]);
       emit('connected', { sdk: typeof data.sdk === 'string' ? data.sdk.slice(0, 20) : undefined });
     }
 
@@ -266,19 +380,19 @@
   }
 
   /**
-   * The iframe attributes Rante uses for an app. Bundle apps (served from gallerycdn.rante.com) get no
-   * allow-same-origin: they run in an opaque origin and cannot reach rante.com cookies or storage.
+   * The iframe attributes Rante uses for an app. Bundle apps (served from gallerycdn.rante.com) get exactly the
+   * gallery's own sandbox flags, without allow-same-origin: they run in an opaque origin and cannot reach rante.com
+   * cookies or storage. Their frame sends no referrer, because the address carries the frame token.
    * @param {{hosting: 'bundle'|'external', permissions?: string[]}} app
    */
   function frameAttributes(app) {
-    var sandbox = ['allow-scripts', 'allow-forms', 'allow-popups', 'allow-popups-to-escape-sandbox', 'allow-downloads'];
-    if (app && app.hosting === 'external') sandbox.splice(1, 0, 'allow-same-origin');
+    var external = !!(app && app.hosting === 'external');
     var allow = [];
     if (app && Array.isArray(app.permissions) && app.permissions.indexOf('clipboard.write') >= 0) allow.push('clipboard-write');
     return {
-      sandbox: sandbox.join(' '),
+      sandbox: (external ? EXTERNAL_SANDBOX : BUNDLE_SANDBOX).join(' '),
       allow: allow.join('; '),
-      referrerpolicy: 'strict-origin',
+      referrerpolicy: external ? 'strict-origin' : 'no-referrer',
       loading: 'eager'
     };
   }
@@ -287,8 +401,12 @@
     version: VERSION,
     PROTOCOL_VERSION: PROTOCOL_VERSION,
     METHOD_SCOPES: METHOD_SCOPES,
+    GALLERY_HOST_SUFFIX: GALLERY_HOST_SUFFIX,
     createBridge: createBridge,
+    createBundleBridge: createBundleBridge,
+    bundleFrameTarget: bundleFrameTarget,
+    galleryOrigin: galleryOrigin,
     frameAttributes: frameAttributes,
-    internals: { filterContext: filterContext, paramsProblem: paramsProblem }
+    internals: { filterContext: filterContext, paramsProblem: paramsProblem, galleryLabel: galleryLabel }
   };
 });

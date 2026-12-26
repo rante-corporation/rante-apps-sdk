@@ -27,6 +27,9 @@ What that means while you build the app:
   Keep state in memory, or on your API with a token from `Rante.getAccessToken()`.
 - Use hash-based routing (`/#/settings`). `history.pushState` with a new URL is refused in an opaque origin.
   React Router: `createHashRouter`. Vue Router: `createWebHashHistory`. Angular: `withHashLocation()`.
+- Rante opens your page at `?rante_frame=<token>`, and the gallery serves a page only with a valid token. Links between
+  your own pages must keep that query, and stop working once the token expires (after at most 600 seconds); see
+  [protocol.md](protocol.md#bundle-apps).
 - Your own files are cross-origin to your page, so Rante serves them with `Access-Control-Allow-Origin: *`; module
   scripts (`<script type="module" crossorigin>`), `fetch('./data.json')` and fonts work as usual.
 
@@ -37,21 +40,35 @@ your server inside the frame are blocked or partitioned in most browsers. Authen
 
 ## The frame
 
+A bundle app's frame:
+
 ```html
-<iframe src="https://{app}.gallerycdn.rante.com/1.0.0/index.html"
-        sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads"
+<iframe src="https://{app}.gallerycdn.rante.com/1.0.0/index.html?rante_frame=<token>"
+        sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads"
         allow="clipboard-write"            (only with the clipboard.write permission)
-        referrerpolicy="strict-origin"></iframe>
+        referrerpolicy="no-referrer"></iframe>
 ```
 
-External apps get the same sandbox plus `allow-same-origin`. No app gets `allow-top-navigation` (it cannot navigate
-the Rante page away), `allow-modals` (no `alert()` over Rante), camera, microphone, location or payment features.
-`allow-popups-to-escape-sandbox` lets "Sign in" and "Open in new tab" pop-ups work normally.
+- The sandbox flags are exactly the ones in the gallery's own `Content-Security-Policy` sandbox (below). A frame's
+  effective sandbox is the intersection of the two, so listing another flag would change nothing.
+- Never `allow-same-origin`: even if the frame ever held a page from Rante's own site (a wrong address, a redirect),
+  that page would stay opaque, so it could not lift its own sandbox and act as the Rante page with the person's
+  session.
+- No `allow-popups-to-escape-sandbox`: pop-ups a bundle app opens stay sandboxed, with an opaque origin. To open
+  another site normally, use `Rante.openUrl()` (the `navigation` permission): the host asks the person and opens the
+  address in a new tab itself.
+- `referrerpolicy="no-referrer"`: the address carries the frame token (see [protocol.md](protocol.md#bundle-apps)),
+  which must not leave in a `Referer` header.
+
+External apps' frames add `allow-same-origin`, because they run on their own origin and keep their own storage, and
+use `referrerpolicy="strict-origin"`. Rante never frames an external app whose address is on `rante.com` or one of
+its subdomains. No app gets `allow-top-navigation` (it cannot navigate the Rante page away), camera, microphone,
+location or payment features.
 
 ## What Rante serves with a bundle app's files
 
 ```
-Content-Security-Policy: sandbox allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads;
+Content-Security-Policy: sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads;
   default-src 'none'; script-src {self} 'wasm-unsafe-eval'; style-src {self} 'unsafe-inline';
   img-src {self} data: blob: {connect}; media-src {self} data: blob: {connect}; font-src {self} data:;
   connect-src {self} {connect}; manifest-src {self}; form-action {connect or 'none'};
@@ -60,7 +77,7 @@ Content-Security-Policy: sandbox allow-scripts allow-forms allow-popups allow-po
 Access-Control-Allow-Origin: *
 Cross-Origin-Resource-Policy: cross-origin
 X-Content-Type-Options: nosniff
-Referrer-Policy: strict-origin-when-cross-origin
+Referrer-Policy: no-referrer
 Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), hid=(), bluetooth=()
 Cache-Control: public, max-age=31536000, immutable
 ```
@@ -90,8 +107,18 @@ ID as `aud`. Validate them on your server before trusting anything in them: the 
 
 The SDK sends its hello only to `https://portal.rante.com` and never to `"*"`, accepts the answer only from its
 parent window and that origin, and moves everything else to a private `MessageChannel`. The host accepts a hello
-only from the iframe it created, from that iframe's exact origin, and for the app it opened. Details:
-[protocol.md](protocol.md).
+only from the iframe it created and for the app it opened:
+
+- **External apps:** from that iframe's exact origin; the answer goes to that origin.
+- **Bundle apps:** the document is opaque, so its hello arrives with the origin `"null"`, and the answer can only be
+  posted with the target `"*"`. The host makes up for the missing origin with the frame token: it loads the app at
+  `?rante_frame=<token>`, a token issued for that one frame load that expires after at most 600 seconds, and accepts
+  only a hello whose `frame` field carries it. `event.source` proves the hello came from the host's own iframe, and
+  the token proves it came from the page the gallery served for this load, not from another site's page that the app
+  navigated to and that sandboxed itself. The answer is posted only to that iframe's window, right after such a hello.
+  The token never leaves in a `Referer` header: the gallery and the frame both use `no-referrer`.
+
+Details: [protocol.md](protocol.md#bundle-apps).
 
 ## Reporting a vulnerability
 

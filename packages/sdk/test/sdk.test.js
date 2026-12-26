@@ -13,8 +13,12 @@ const APP_ORIGIN = 'https://3f2b8c1e7d4a4e9ba6c51d2e3f4a5b6c.gallerycdn.rante.co
 const APP = { id: '3f2b8c1e-7d4a-4e9b-a6c5-1d2e3f4a5b6c', version: '1.0.0' };
 
 class FakeWindow {
-  constructor(origin) {
+  // origin 'null' is an opaque origin (a sandboxed document without allow-same-origin); options.search is the query of
+  // the window's own address, as location.search gives it.
+  constructor(origin, options) {
     this.origin = origin;
+    this.location = { search: (options && options.search) || '' };
+    this.received = [];
     this.listeners = new Set();
     this.parent = this;
     this.setTimeout = setTimeout;
@@ -44,7 +48,9 @@ function frame(hostWin, appWin) {
   };
   const appAsSeenByHost = {
     postMessage(data, targetOrigin, transfer) {
-      if (targetOrigin !== '*' && targetOrigin !== appWin.origin) return;
+      appWin.received.push({ data, targetOrigin });
+      // An opaque origin matches no target origin: only "*" reaches it.
+      if (targetOrigin !== '*' && (appWin.origin === 'null' || targetOrigin !== appWin.origin)) return;
       appWin.deliver(data, hostWin.origin, hostAsSeenByApp, transfer);
     }
   };
@@ -334,4 +340,208 @@ test('createBridge validates its options', () => {
   assert.throws(() => RanteHost.createBridge(Object.assign({}, base, { appOrigin: 'http://localhost:5173' })), TypeError);
   const dev = RanteHost.createBridge(Object.assign({}, base, { appOrigin: 'http://localhost:5173', allowDevelopmentOrigin: true }));
   dev.dispose();
+});
+
+// Bundle apps (0.2.0). The Rante Gallery serves a bundle's files with a CSP sandbox and no allow-same-origin, so the
+// app's document has an opaque origin: its hello arrives with origin "null", and only "*" reaches it.
+
+const BUNDLE_TOKEN = 'ft1.eyJhcHAiOiIzZjJiIn0.c2lnbmF0dXJl-_';
+const BUNDLE_SRC = `${APP_ORIGIN}/1.0.0/index.html?rante_frame=${BUNDLE_TOKEN}`;
+
+function setupBundle(t, options) {
+  options = options || {};
+  const hostWin = new FakeWindow(HOST_ORIGIN);
+  const search = options.search === undefined ? `?rante_frame=${BUNDLE_TOKEN}` : options.search;
+  const appWin = new FakeWindow(options.appWindowOrigin || 'null', { search });
+  const iframe = frame(hostWin, appWin);
+  const events = [];
+  const bridge = RanteHost.createBundleBridge(Object.assign({
+    window: hostWin,
+    frame: iframe,
+    src: BUNDLE_SRC,
+    frameToken: BUNDLE_TOKEN,
+    app: APP,
+    permissions: ['user.read', 'tenant.read'],
+    host: { name: 'portal', version: '1.0.0' },
+    handlers: {
+      'context.get': () => ({ user: { id: 'u-1', displayName: 'Ada Lovelace' }, tenant: { id: 't-1', name: 'Contoso Ltd' } })
+    },
+    onEvent: (type, detail) => events.push({ type, detail })
+  }, options.bridge));
+  const sdk = Rante.create(appWin);
+  t.after(() => {
+    sdk.disconnect();
+    bridge.dispose();
+  });
+  return { hostWin, appWin, bridge, sdk, events };
+}
+
+test('readFrameToken reads rante_frame from the page address', () => {
+  const read = Rante.internals.readFrameToken;
+  assert.equal(read('?rante_frame=abc'), 'abc');
+  assert.equal(read('?x=1&rante_frame=a%2Bb.c-d_e'), 'a+b.c-d_e');
+  assert.equal(read('?rante_frame=first&rante_frame=second'), 'first');
+  assert.equal(read('?rante_frame='), undefined);
+  assert.equal(read('?other=1'), undefined);
+  assert.equal(read(''), undefined);
+  assert.equal(read(undefined), undefined);
+});
+
+test('the hello carries the frame token read when the SDK loaded, and still goes only to the host origins', async (t) => {
+  const { sdk, appWin, bridge } = setupBundle(t);
+  // App code rewrites its address after the SDK loaded (history.replaceState): the token read at load still counts.
+  appWin.location.search = '';
+  await sdk.init();
+  assert.equal(bridge.isConnected(), true);
+  assert.ok(appWin.sent.length > 0);
+  for (const m of appWin.sent) {
+    assert.equal(m.targetOrigin, HOST_ORIGIN);
+    assert.equal(m.data.frame, BUNDLE_TOKEN);
+  }
+});
+
+test('without ?rante_frame= the hello has no frame field, and an external app still gets connect on its origin', async (t) => {
+  const { sdk, appWin } = setup(t);
+  await sdk.init();
+  for (const m of appWin.sent) assert.ok(!Object.prototype.hasOwnProperty.call(m.data, 'frame'));
+  const connects = appWin.received.filter((m) => m.data.type === 'connect');
+  assert.ok(connects.length > 0);
+  for (const m of connects) assert.equal(m.targetOrigin, APP_ORIGIN);
+});
+
+test('bundle: connects from an opaque origin, with connect posted to the frame with "*"', async (t) => {
+  const { sdk, appWin, events } = setupBundle(t);
+  const info = await sdk.init({ appId: APP.id });
+  assert.deepEqual(info.app, APP);
+  assert.deepEqual(info.permissions, ['user.read', 'tenant.read']);
+  const connects = appWin.received.filter((m) => m.data.type === 'connect');
+  assert.ok(connects.length > 0);
+  for (const m of connects) assert.equal(m.targetOrigin, '*');
+  assert.deepEqual(await sdk.getTenant(), { id: 't-1', name: 'Contoso Ltd' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(events.some((e) => e.type === 'connected'));
+  assert.ok(events.some((e) => e.type === 'ready'));
+});
+
+test('bundle: a hello without this frame load\'s token is refused', async (t) => {
+  for (const search of ['', '?rante_frame=another-token', `?rante_frame=${BUNDLE_TOKEN}x`]) {
+    const { sdk, bridge, events } = setupBundle(t, { search });
+    await assert.rejects(sdk.init({ timeoutMs: 300 }), { code: 'timeout' });
+    assert.equal(bridge.isConnected(), false, search);
+    assert.ok(events.some((e) => e.type === 'rejected' && e.detail.reason === 'frame_token'), search);
+    assert.ok(events.every((e) => !JSON.stringify(e.detail).includes(BUNDLE_TOKEN)), 'events never carry the token');
+  }
+});
+
+test('bundle: the host refuses a hello from a non-opaque origin, from another frame, or for another app', async (t) => {
+  // The frame's document is not sandboxed (origin is the gallery origin itself): not what the gallery serves.
+  const notOpaque = setupBundle(t, { appWindowOrigin: APP_ORIGIN });
+  await assert.rejects(notOpaque.sdk.init({ timeoutMs: 300 }), { code: 'timeout' });
+  assert.equal(notOpaque.bridge.isConnected(), false);
+
+  // Another sandboxed frame on the same host page that knows the token: event.source is not our iframe.
+  const { hostWin, bridge, appWin, events } = setupBundle(t);
+  const intruder = new FakeWindow('null', { search: `?rante_frame=${BUNDLE_TOKEN}` });
+  frame(hostWin, intruder);
+  const sdkIntruder = Rante.create(intruder);
+  t.after(() => sdkIntruder.disconnect());
+  await assert.rejects(sdkIntruder.init({ timeoutMs: 300 }), { code: 'timeout' });
+  assert.equal(bridge.isConnected(), false);
+
+  // Our frame, the right token, but a hello for another app.
+  const other = Rante.create(appWin);
+  t.after(() => other.disconnect());
+  await assert.rejects(other.init({ appId: '00000000-1111-2222-3333-444444444444', timeoutMs: 300 }), { code: 'timeout' });
+  assert.ok(events.some((e) => e.type === 'rejected' && e.detail.reason === 'app_mismatch'));
+  assert.equal(bridge.isConnected(), false);
+});
+
+test('bundle: another page of the same bundle with the same token replaces the connection', async (t) => {
+  const { appWin, bridge } = setupBundle(t);
+  const first = Rante.create(appWin);
+  t.after(() => first.disconnect());
+  await first.init();
+  const second = Rante.create(appWin);
+  t.after(() => second.disconnect());
+  await second.init();
+  assert.equal(bridge.isConnected(), true);
+  await second.getContext();
+  await assert.rejects(first.request('context.get', {}, { timeoutMs: 200 }), { code: 'timeout' });
+});
+
+test('galleryOrigin computes the origin from the AppId alone', () => {
+  assert.equal(RanteHost.galleryOrigin(APP.id), APP_ORIGIN);
+  assert.equal(RanteHost.galleryOrigin(APP.id.toUpperCase()), APP_ORIGIN);
+  assert.equal(RanteHost.GALLERY_HOST_SUFFIX, 'gallerycdn.rante.com');
+  for (const bad of ['3f2b8c1e7d4a4e9ba6c51d2e3f4a5b6c', `{${APP.id}}`, 'app', '', null, undefined, 42]) {
+    assert.equal(RanteHost.galleryOrigin(bad), null, String(bad));
+  }
+});
+
+test('bundleFrameTarget accepts only the gallery address for this AppId, version and token', () => {
+  const base = { appId: APP.id, version: '1.0.0', frameUrl: BUNDLE_SRC, frameToken: BUNDLE_TOKEN };
+  const check = (changes) => RanteHost.bundleFrameTarget(Object.assign({}, base, changes));
+  assert.deepEqual(check({}), { src: BUNDLE_SRC, appOrigin: APP_ORIGIN, frameToken: BUNDLE_TOKEN });
+  assert.equal(check({ appId: APP.id.toUpperCase() }).appOrigin, APP_ORIGIN);
+  assert.equal(check({ entryOrigin: APP_ORIGIN }).src, BUNDLE_SRC);
+  assert.equal(check({ version: '1.0.0+build.5', frameUrl: `${APP_ORIGIN}/1.0.0+build.5/app/index.html?rante_frame=${BUNDLE_TOKEN}` }).appOrigin, APP_ORIGIN);
+
+  const q = `?rante_frame=${BUNDLE_TOKEN}`;
+  const problems = [
+    [{ entryOrigin: 'https://other.example' }, 'frame_origin'],
+    [{ frameUrl: `https://00000000111122223333444444444444.gallerycdn.rante.com/1.0.0/index.html${q}` }, 'frame_origin'],
+    [{ frameUrl: `https://evil.example/1.0.0/index.html${q}` }, 'frame_origin'],
+    [{ frameUrl: `${APP_ORIGIN}:8443/1.0.0/index.html${q}` }, 'frame_origin'],
+    [{ appId: '3f2b8c1e7d4a4e9ba6c51d2e3f4a5b6c' }, 'frame_origin'],
+    [{ appId: undefined }, 'frame_origin'],
+    [{ frameUrl: BUNDLE_SRC.replace('https:', 'http:') }, 'frame_url'],
+    [{ frameUrl: BUNDLE_SRC.replace('https://', 'https://user:pw@') }, 'frame_url'],
+    [{ frameUrl: 'not a url' }, 'frame_url'],
+    [{ frameUrl: undefined }, 'frame_url'],
+    [{ version: '.', frameUrl: `${APP_ORIGIN}/./index.html${q}` }, 'frame_url'],
+    [{ version: '..' }, 'frame_url'],
+    [{ version: '' }, 'frame_url'],
+    [{ version: 'a'.repeat(65) }, 'frame_url'],
+    [{ version: '1.0.0/x' }, 'frame_url'],
+    [{ version: '1.0.1' }, 'frame_url'],
+    [{ frameUrl: `${APP_ORIGIN}/1.0.0${q}` }, 'frame_url'],
+    [{ frameUrl: `${APP_ORIGIN}/1.0.0x/index.html${q}` }, 'frame_url'],
+    [{ frameUrl: `${APP_ORIGIN}/1.0.0/../2.0.0/index.html${q}` }, 'frame_url'],
+    [{ frameUrl: `${APP_ORIGIN}/1.0.0/index.html` }, 'frame_token'],
+    [{ frameUrl: `${BUNDLE_SRC}&x=1` }, 'frame_token'],
+    [{ frameUrl: `${BUNDLE_SRC}&rante_frame=${BUNDLE_TOKEN}` }, 'frame_token'],
+    [{ frameUrl: `${APP_ORIGIN}/1.0.0/index.html?frame=${BUNDLE_TOKEN}` }, 'frame_token'],
+    [{ frameToken: 'another-token' }, 'frame_token'],
+    [{ frameToken: '' }, 'frame_token']
+  ];
+  for (const [changes, problem] of problems) {
+    assert.deepEqual(check(changes), { problem }, JSON.stringify(changes));
+  }
+});
+
+test('createBundleBridge validates its options', () => {
+  const win = new FakeWindow(HOST_ORIGIN);
+  const base = { window: win, frame: { contentWindow: {} }, app: APP, permissions: [], src: BUNDLE_SRC, frameToken: BUNDLE_TOKEN };
+  const make = (changes) => RanteHost.createBundleBridge(Object.assign({}, base, changes));
+  assert.throws(() => RanteHost.createBundleBridge(), TypeError);
+  assert.throws(() => make({ window: undefined }), TypeError);
+  assert.throws(() => make({ frame: undefined }), TypeError);
+  assert.throws(() => make({ frameToken: undefined }), TypeError);
+  assert.throws(() => make({ frameToken: 'another-token' }), TypeError);
+  assert.throws(() => make({ app: { id: 'app', version: '1.0.0' } }), TypeError);
+  assert.throws(() => make({ app: { id: APP.id, version: '2.0.0' } }), TypeError);
+  assert.throws(() => make({ src: `https://evil.example/1.0.0/index.html?rante_frame=${BUNDLE_TOKEN}` }), TypeError);
+  make({}).dispose();
+});
+
+test('frameAttributes: bundle frames get the gallery sandbox and no referrer; external frames are unchanged', () => {
+  const bundle = RanteHost.frameAttributes({ hosting: 'bundle', permissions: ['clipboard.write'] });
+  assert.equal(bundle.sandbox, 'allow-scripts allow-forms allow-popups allow-modals allow-downloads');
+  assert.equal(bundle.referrerpolicy, 'no-referrer');
+  assert.equal(bundle.allow, 'clipboard-write');
+  assert.equal(RanteHost.frameAttributes({ hosting: 'bundle' }).allow, '');
+  const external = RanteHost.frameAttributes({ hosting: 'external', permissions: ['clipboard.write'] });
+  assert.equal(external.sandbox, 'allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox allow-downloads');
+  assert.equal(external.referrerpolicy, 'strict-origin');
+  assert.equal(external.allow, 'clipboard-write');
 });

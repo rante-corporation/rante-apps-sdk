@@ -8,8 +8,9 @@ frame, for the tenants that install them from the Rante marketplace.
 | [`@rante/sdk`](packages/sdk) | The JavaScript SDK your app uses to talk to Rante: the signed-in person, the tenant, access tokens for your API, notifications, theme. `postMessage` under the hood. |
 | [`@rante/cli`](packages/cli) | The `rante` command: create `manifest.json`, check your app, and pack a static app into a `.rante` package. |
 
-Both are plain JavaScript with no dependencies. Status: **0.1.0, not yet on npm.** Rante's hosting of apps is being
-built to the design in [docs/](docs); until it is live the SDK has no host to connect to.
+Both are plain JavaScript with no dependencies. Status: **@rante/sdk 0.2.0 and @rante/cli 0.1.0, not yet on npm.**
+Rante's hosting of apps is being built to the design in [docs/](docs); until it is live the SDK has no host to
+connect to.
 
 **Server SDKs.** Your app's backend checks the access tokens the SDK hands out (see [docs/tokens.md](docs/tokens.md))
 with the server SDK for its language: [Node.js](https://github.com/rante-corporation/rante-apps-sdk-node),
@@ -34,6 +35,14 @@ npx @rante/cli pack dist            # writes expense-tracker-1.0.0.rante
 Upload the `.rante` file in the Rante Portal (Developers > Apps > Hosting) and choose the Rante Storage account it
 goes into. Rante checks the package, stores its files under `apps/{id}/{version}/`, and serves each app from its own
 origin, `https://{app}.gallerycdn.rante.com`.
+
+Rante opens a bundle app's page at `?rante_frame=<token>`, a frame token issued for that one opening of the app. The
+SDK sends it back to Rante to prove the page is the one Rante framed, and the gallery serves a page only with a valid
+token. If your app has more than one HTML page, **keep `?rante_frame=<the same token>` on the links between your own
+pages**. The token expires after at most 600 seconds; after that, such a link fails until the person reloads the app,
+which gets a new token. Single-page apps with hash routing (`/#/settings`) are not affected once they have loaded,
+and files your page loads (scripts, styles, images, `fetch`) need no token. Details:
+[docs/protocol.md](docs/protocol.md#bundle-apps).
 
 **External (you host it).** Register a `manifest.json` whose `entryPoint` is your HTTPS address. Rante opens it in a
 sandboxed frame. See [examples/hello-external](examples/hello-external).
