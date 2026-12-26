@@ -18,6 +18,9 @@ the target `"*"` reaches it. A frame token in the page's address takes the place
   `allow-popups-to-escape-sandbox` removed) and `referrerpolicy="no-referrer"`. External frames are unchanged.
 - docs: the Bundle profile in protocol.md and security.md; README: keep `?rante_frame=` on links between a bundle's
   own pages, and the token expires after at most 600 seconds.
+- docs/security.md: the headers the gallery sends, as it sends them. Pages are `no-store`; other files are
+  `public, max-age=300` with `Access-Control-Allow-Origin: *` and an `ETag` (no longer "immutable, one year"). Errors
+  are `no-store`. A file requested with a query string is not found.
 
 ## 0.1.0 (unreleased)
 

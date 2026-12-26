@@ -67,6 +67,8 @@ location or payment features.
 
 ## What Rante serves with a bundle app's files
 
+Every response, errors included:
+
 ```
 Content-Security-Policy: sandbox allow-scripts allow-forms allow-popups allow-modals allow-downloads;
   default-src 'none'; script-src {self} 'wasm-unsafe-eval'; style-src {self} 'unsafe-inline';
@@ -74,13 +76,25 @@ Content-Security-Policy: sandbox allow-scripts allow-forms allow-popups allow-mo
   connect-src {self} {connect}; manifest-src {self}; form-action {connect or 'none'};
   base-uri 'none'; object-src 'none'; frame-src 'none'; worker-src 'none';
   frame-ancestors https://portal.rante.com
-Access-Control-Allow-Origin: *
 Cross-Origin-Resource-Policy: cross-origin
 X-Content-Type-Options: nosniff
 Referrer-Policy: no-referrer
-Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), hid=(), bluetooth=()
-Cache-Control: public, max-age=31536000, immutable
+Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=(), serial=(), bluetooth=(), hid=()
+Vary: Sec-Fetch-Mode, Sec-Fetch-Dest
 ```
+
+A file that is served also carries `ETag: "<the file's SHA-256, in hex>"`, and then:
+
+```
+A page, opened in the frame with its frame token:
+Cache-Control: no-store
+
+Any other file (scripts, styles, images, fonts, data):
+Cache-Control: public, max-age=300
+Access-Control-Allow-Origin: *
+```
+
+An error has an empty `{connect}`, `Cache-Control: no-store`, and no `Access-Control-Allow-Origin` or `ETag`.
 
 `{self}` is the app's own origin and `{connect}` the manifest's `connect` list. In practice:
 
@@ -91,6 +105,11 @@ Cache-Control: public, max-age=31536000, immutable
   version adds an origin the tenant has not approved (see [manifest.md](manifest.md#permissions)).
 - Other sites cannot frame your app; only Rante can.
 - Requests to the gallery carry no cookies that reach your code, and responses never set any.
+- Pages are never cached, because each opening needs a fresh frame token. Your other files are cached for five
+  minutes, and then the browser checks them again with their `ETag`. Each version has its own path (`/1.0.0/...`), so
+  a new version never gets an old version's files.
+- Request your files (everything but pages) without a query string: the gallery answers `404` for `app.js?v=2`. File
+  names with a content hash (`app.3f9a1c.js`), as build tools make them, work as usual.
 
 ## Data the app can get
 
