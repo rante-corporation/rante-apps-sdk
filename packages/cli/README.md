@@ -38,9 +38,9 @@ Packing this repository's [hello-bundle example](../../examples/hello-bundle):
 $ npx @rante/cli pack examples/hello-bundle
 Packed /work/hello-rante-1.0.0.rante
   app       Hello Rante 1.0.0 (3f2b8c1e-7d4a-4e9b-a6c5-1d2e3f4a5b6c)
-  files     6 (25,404 bytes unpacked)
-  package   8,573 bytes
-  sha256    a76e2d311536399a5ae9ed5e2baaaa99ca86582e320fb07b0cf5cd551d388522
+  files     6 (46,842 bytes unpacked)
+  package   13,844 bytes
+  sha256    ca19c4b181e882ea3c74a5d788354aff178121a6cba418a64fd5b4a2b5934eeb
 ```
 
 ### `rante validate <path> [--json]`
@@ -70,4 +70,7 @@ const result = validatePackage(fs.readFileSync('app-1.0.0.rante'));
 if (!result.ok) console.error(result.errors); // [{ code, message, path? }]
 ```
 
-Error codes are stable; Rante's servers use the same ones.
+Error codes are stable; Rante's servers use the same ones. `validateManifest(manifest)` returns
+`[{ code, field, message }]`, where `code` is `manifest_invalid`, `permission_not_available` (a `graph:` permission
+hosted apps cannot have yet) or `connect_host_not_allowed` (a `connect` origin on `rante.com`); see
+[manifest.md](../../docs/manifest.md#errors).

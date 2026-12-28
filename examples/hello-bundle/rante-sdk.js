@@ -1,4 +1,4 @@
-/*! Rante Apps SDK 0.2.0 - https://github.com/rante-corporation/rante-apps-sdk - MIT License
+/*! Rante Apps SDK 0.3.0 - https://github.com/rante-corporation/rante-apps-sdk - MIT License
  * Talks to the Rante host page from inside an app's iframe, over postMessage and a private MessageChannel.
  * Plain ES2019, no dependencies, no build step. Protocol: docs/protocol.md.
  * A bundle app's page is opened with ?rante_frame=<token>; the SDK reads it when this file runs and sends it in its
@@ -8,6 +8,8 @@
  *   const user = await Rante.getUser();            // needs the "user.read" permission
  *   const tenant = await Rante.getTenant();        // needs "tenant.read"
  *   const { token } = await Rante.getAccessToken(); // needs "auth.token": send it to your API
+ *   const me = await Rante.graph.get('/me');       // needs "graph:me.read": { status, ok, body }
+ *   await Rante.data.set('user', 'settings', { compact: true }); // needs "appdata.user"
  *   Rante.on('theme.changed', (e) => applyTheme(e.theme));
  */
 (function (root, factory) {
@@ -29,7 +31,7 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  var VERSION = '0.2.0';
+  var VERSION = '0.3.0';
   var PROTOCOL_VERSION = 1;
   var DEFAULT_HOST_ORIGINS = ['https://portal.rante.com'];
   var FRAME_PARAM = 'rante_frame';
@@ -37,11 +39,42 @@
   var DEFAULT_CONNECT_TIMEOUT_MS = 10000;
   var DEFAULT_REQUEST_TIMEOUT_MS = 15000;
   var TOKEN_REQUEST_TIMEOUT_MS = 60000;
+  var FILE_REQUEST_TIMEOUT_MS = 60000;
   var TOKEN_REFRESH_MARGIN_MS = 60000;
   var METHOD_NAME = /^[a-z][a-zA-Z]*(\.[a-z][a-zA-Z]*)+$/;
   var HOST_ORIGIN = /^https:\/\/[a-z0-9.-]+(:\d{1,5})?$/;
   var DEV_HOST_ORIGIN = /^http:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?$/;
   var NOTIFICATION_KINDS = ['info', 'success', 'warning', 'error'];
+  /** The error codes a host answers with (docs/protocol.md). The SDK reports any other code as host_error. */
+  var HOST_ERROR_CODES = ['permission_denied', 'not_supported', 'invalid_request', 'rate_limited', 'unavailable',
+    'host_error', 'conflict', 'quota_exceeded'];
+
+  /**
+   * Rante Graph through the host (graph.request). A path is relative to /v1.0/tenants/{tenant}, and its first segment
+   * decides the permission it needs: [for GET, for the other methods]; a person's departments (/me/departments,
+   * /users/{id}/departments) need graph:departments.read. The host checks the same table, and Rante checks again on its
+   * own servers.
+   */
+  var GRAPH_ROUTES = {
+    me: ['graph:me.read', 'graph:me.read'],
+    users: ['graph:users.read', 'graph:users.read'],
+    groups: ['graph:groups.read', 'graph:groups.read'],
+    departments: ['graph:departments.read', 'graph:departments.read'],
+    legalEntities: ['graph:legalentities.read', 'graph:legalentities.read'],
+    drive: ['graph:drive.read', 'graph:drive.write'],
+    'storage-accounts': ['graph:drive.read', 'graph:drive.write']
+  };
+  var GRAPH_PATH_MAX = 2048;
+  var GRAPH_BODY_MAX_BYTES = 262144;   // 256 KiB of JSON, as UTF-8
+  var GRAPH_FILE_MAX_BYTES = 20971520; // 20 MiB
+
+  /** App storage (appdata.*): the permission of each scope, and the limits Rante's store applies. */
+  var DATA_SCOPES = { user: 'appdata.user', tenant: 'appdata.tenant' };
+  var DATA_KEY = /^[A-Za-z0-9._:\/-]{1,200}$/;
+  var DATA_PREFIX = /^[A-Za-z0-9._:\/-]{0,200}$/;
+  var DATA_VALUE_MAX_BYTES = 65536;    // 64 KiB of JSON, as UTF-8
+  var DATA_GET_MANY_MAX = 50;
+  var DATA_LIST_MAX = 100;
 
   class RanteError extends Error {
     constructor(code, message) {
@@ -55,6 +88,14 @@
     return value !== null && typeof value === 'object' && !Array.isArray(value);
   }
 
+  function has(object, key) {
+    return Object.prototype.hasOwnProperty.call(object, key);
+  }
+
+  function isArrayBuffer(value) {
+    return Object.prototype.toString.call(value) === '[object ArrayBuffer]';
+  }
+
   function stringArray(value) {
     if (!Array.isArray(value)) return [];
     var out = [];
@@ -66,6 +107,36 @@
 
   function text(value, max) {
     return typeof value === 'string' ? value.slice(0, max) : undefined;
+  }
+
+  /** An invalid_request error with the message, or null when there is no message. */
+  function invalid(message) {
+    return message ? new RanteError('invalid_request', message) : null;
+  }
+
+  /** The length of a string in UTF-8 bytes. */
+  function utf8Length(value) {
+    var bytes = 0;
+    for (var i = 0; i < value.length; i++) {
+      var c = value.charCodeAt(i);
+      if (c < 0x80) bytes += 1;
+      else if (c < 0x800) bytes += 2;
+      else if (c >= 0xd800 && c <= 0xdbff && i + 1 < value.length && (value.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+        bytes += 4;
+        i++;
+      } else bytes += 3;
+    }
+    return bytes;
+  }
+
+  /** A value as JSON text, or undefined when it is not JSON (undefined, a function, a cycle, a BigInt). */
+  function toJson(value) {
+    try {
+      var json = JSON.stringify(value);
+      return typeof json === 'string' ? json : undefined;
+    } catch (err) {
+      return undefined;
+    }
   }
 
   function randomId(win) {
@@ -130,9 +201,12 @@
     };
   }
 
+  /** A host's error as a RanteError. A code the protocol does not define (from a newer host, say) is host_error. */
   function toError(error) {
     if (!isObject(error)) return new RanteError('host_error', 'The Rante host returned an error.');
-    return new RanteError(text(error.code, 50) || 'host_error', text(error.message, 500) || 'The Rante host returned an error.');
+    var code = text(error.code, 50);
+    return new RanteError(HOST_ERROR_CODES.indexOf(code) >= 0 ? code : 'host_error',
+      text(error.message, 500) || 'The Rante host returned an error.');
   }
 
   function documentHeight(win) {
@@ -141,6 +215,196 @@
     var el = doc.documentElement;
     var body = doc.body;
     return Math.ceil(Math.max(el.scrollHeight || 0, el.offsetHeight || 0, body ? body.scrollHeight || 0 : 0));
+  }
+
+  function optionsProblem(options) {
+    return options === undefined || options === null || isObject(options) ? null : 'options must be an object.';
+  }
+
+  /**
+   * Why a Rante Graph path cannot be sent, or null. A path is relative to /v1.0/tenants/{tenant}: the host adds the
+   * tenant of the person's session, and nothing in the path may step out of it.
+   */
+  function graphPathProblem(path) {
+    if (typeof path !== 'string' || path.length < 2 || path.length > GRAPH_PATH_MAX || path.charAt(0) !== '/') {
+      return 'path must start with "/": it is relative to /v1.0/tenants/{tenant}, for example "/me" (at most ' +
+        GRAPH_PATH_MAX + ' characters).';
+    }
+    if (!/^[\x21-\x7e]+$/.test(path)) {
+      return 'path must be printable ASCII without spaces; encode names and IDs in it with encodeURIComponent.';
+    }
+    if (/\/\/|\.\.|\\|#|\?|%2f|%5c|%2e/i.test(path) || /\/\.(\/|$)/.test(path) || path.charAt(path.length - 1) === '/') {
+      return 'path must not contain "//", "..", a "." segment, "\\", "#", "?" or an encoded "/", "\\" or ".", and ' +
+        'must not end with "/" (pass query parameters in query).';
+    }
+    return null;
+  }
+
+  /** The permission a Rante Graph request needs, or null when apps cannot call the path through Rante. */
+  function graphScope(method, path) {
+    var segments = typeof path === 'string' ? path.split('/') : [];
+    var first = segments[1];
+    if (typeof first !== 'string' || !has(GRAPH_ROUTES, first)) return null;
+    // A person's departments: /me/departments and /users/{id}/departments.
+    if ((first === 'me' && segments[2] === 'departments') || (first === 'users' && segments[3] === 'departments')) {
+      return 'graph:departments.read';
+    }
+    return GRAPH_ROUTES[first][method === 'GET' ? 0 : 1];
+  }
+
+  function graphQueryProblem(query) {
+    if (query === undefined) return null;
+    if (!isObject(query)) return 'query must be an object of parameter names and values.';
+    var names = Object.keys(query);
+    if (names.length > 50) return 'query has more than 50 parameters.';
+    for (var i = 0; i < names.length; i++) {
+      var value = query[names[i]];
+      if (names[i].length === 0 || names[i].length > 100) return 'A query parameter name is 1 to 100 characters.';
+      if (!(typeof value === 'string' && value.length <= 2048) && !(typeof value === 'number' && isFinite(value)) &&
+          typeof value !== 'boolean') {
+        return 'query.' + names[i] + ' must be a string of at most 2048 characters, a number or a boolean.';
+      }
+    }
+    return null;
+  }
+
+  /** Why an upload's file name or media type cannot be sent, or null. */
+  function fileProblem(name, type) {
+    if (typeof name !== 'string' || name.length === 0 || name.length > 255 || /[\x00-\x1f\x7f\/\\]/.test(name)) {
+      return 'The file needs a name of 1 to 255 characters without "/", "\\" or control characters ' +
+        '(pass options.name for a Blob or an ArrayBuffer).';
+    }
+    if (typeof type !== 'string' || !/^[\x20-\x7e]{1,255}$/.test(type)) {
+      return 'The file\'s type must be a media type such as "text/plain".';
+    }
+    return null;
+  }
+
+  /**
+   * An upload's file as { name, type, data }, where data is a new ArrayBuffer that the SDK transfers to the host. The
+   * caller's own Blob, ArrayBuffer or typed array is left as it is.
+   */
+  function readUploadFile(file, options) {
+    var name = typeof options.name === 'string' ? options.name : file && typeof file.name === 'string' ? file.name : '';
+    var type = typeof options.type === 'string' ? options.type
+      : file && typeof file.type === 'string' && file.type ? file.type : 'application/octet-stream';
+    var problem = fileProblem(name, type);
+    if (problem) return Promise.reject(invalid(problem));
+    var tooLarge = function (size) {
+      return invalid('The file is ' + size + ' bytes; the limit is ' + GRAPH_FILE_MAX_BYTES + ' (20 MiB).');
+    };
+    var data;
+    if (isArrayBuffer(file)) {
+      if (file.byteLength > GRAPH_FILE_MAX_BYTES) return Promise.reject(tooLarge(file.byteLength));
+      data = Promise.resolve(file.slice(0));
+    } else if (typeof ArrayBuffer.isView === 'function' && ArrayBuffer.isView(file)) {
+      if (file.byteLength > GRAPH_FILE_MAX_BYTES) return Promise.reject(tooLarge(file.byteLength));
+      data = Promise.resolve(file.buffer.slice(file.byteOffset, file.byteOffset + file.byteLength));
+    } else if (file && typeof file.arrayBuffer === 'function' && typeof file.size === 'number') {
+      if (file.size > GRAPH_FILE_MAX_BYTES) return Promise.reject(tooLarge(file.size));
+      data = Promise.resolve().then(function () { return file.arrayBuffer(); });
+    } else {
+      return Promise.reject(invalid('file must be a Blob, a File, an ArrayBuffer or a typed array.'));
+    }
+    return data.then(function (buffer) {
+      if (!isArrayBuffer(buffer)) throw invalid('The file could not be read.');
+      return { name: name, type: type, data: buffer };
+    });
+  }
+
+  function readGraphResponse(result) {
+    if (!isObject(result) || typeof result.status !== 'number') {
+      throw new RanteError('host_error', 'The Rante host returned an invalid Rante Graph answer.');
+    }
+    var out = { status: result.status, ok: result.status >= 200 && result.status < 300 };
+    if (result.body !== undefined) out.body = result.body;
+    if (isObject(result.file) && isArrayBuffer(result.file.data)) {
+      out.file = {
+        name: typeof result.file.name === 'string' ? result.file.name : '',
+        type: typeof result.file.type === 'string' && result.file.type ? result.file.type : 'application/octet-stream',
+        data: result.file.data
+      };
+    }
+    return out;
+  }
+
+  function dataKeyProblem(key) {
+    if (typeof key !== 'string' || !DATA_KEY.test(key) || key.charAt(0) === '/' || key.indexOf('//') >= 0) {
+      return 'A key is 1 to 200 characters of A-Z, a-z, 0-9, ".", "_", ":", "/" and "-", with no "/" at the start ' +
+        'and no "//".';
+    }
+    return null;
+  }
+
+  function dataKeysProblem(keys) {
+    if (!Array.isArray(keys) || keys.length === 0 || keys.length > DATA_GET_MANY_MAX) {
+      return 'keys must be an array of 1 to ' + DATA_GET_MANY_MAX + ' keys.';
+    }
+    for (var i = 0; i < keys.length; i++) {
+      var problem = dataKeyProblem(keys[i]);
+      if (problem) return problem;
+    }
+    return null;
+  }
+
+  /** ifMatch (set and delete) and ifNoneMatch (set only). */
+  function preconditionProblem(options, forSet) {
+    if (options.ifMatch !== undefined &&
+        (typeof options.ifMatch !== 'string' || options.ifMatch.length === 0 || options.ifMatch.length > 64)) {
+      return 'ifMatch must be the etag of the item, from get, getMany, list or set.';
+    }
+    if (options.ifNoneMatch !== undefined && (!forSet || options.ifNoneMatch !== '*')) {
+      return forSet ? 'ifNoneMatch can only be "*": write only when the key has no value yet.' : 'delete takes no ifNoneMatch.';
+    }
+    if (options.ifMatch !== undefined && options.ifNoneMatch !== undefined) return 'Use ifMatch or ifNoneMatch, not both.';
+    return null;
+  }
+
+  function dataListProblem(options) {
+    if (options.prefix !== undefined &&
+        (typeof options.prefix !== 'string' || !DATA_PREFIX.test(options.prefix) || options.prefix.charAt(0) === '/')) {
+      return 'prefix must be the start of a key: up to 200 of the characters a key may have, with no "/" at the start.';
+    }
+    if (options.cursor !== undefined && options.cursor !== null &&
+        (typeof options.cursor !== 'string' || options.cursor.length === 0 || options.cursor.length > 1024)) {
+      return 'cursor must be the cursor of the previous page.';
+    }
+    if (options.limit !== undefined && (typeof options.limit !== 'number' || Math.floor(options.limit) !== options.limit ||
+        options.limit < 1 || options.limit > DATA_LIST_MAX)) {
+      return 'limit must be a whole number from 1 to ' + DATA_LIST_MAX + '.';
+    }
+    return null;
+  }
+
+  function readDataItem(item) {
+    if (!isObject(item) || typeof item.key !== 'string' || typeof item.etag !== 'string') return null;
+    return {
+      key: item.key,
+      value: item.value === undefined ? null : item.value,
+      etag: item.etag,
+      updatedAt: typeof item.updatedAt === 'string' ? item.updatedAt : ''
+    };
+  }
+
+  function readDataEntry(entry) {
+    if (!isObject(entry) || typeof entry.key !== 'string' || typeof entry.etag !== 'string') return null;
+    return {
+      key: entry.key,
+      etag: entry.etag,
+      bytes: typeof entry.bytes === 'number' ? entry.bytes : 0,
+      updatedAt: typeof entry.updatedAt === 'string' ? entry.updatedAt : ''
+    };
+  }
+
+  function readUsage(usage) {
+    function count(value) {
+      return typeof value === 'number' && value >= 0 ? value : 0;
+    }
+    return { bytes: count(usage.bytes), keys: count(usage.keys), maxBytes: count(usage.maxBytes), maxKeys: count(usage.maxKeys) };
+  }
+
+  function itemsOf(result) {
+    return isObject(result) && Array.isArray(result.items) ? result.items : [];
   }
 
   /**
@@ -283,6 +547,8 @@
         return Promise.reject(new RanteError('invalid_request', 'Not a method name: ' + String(method)));
       }
       var timeoutMs = requestOptions && typeof requestOptions.timeoutMs === 'number' ? requestOptions.timeoutMs : DEFAULT_REQUEST_TIMEOUT_MS;
+      // Transferred objects (an upload's ArrayBuffer) move to the host instead of being copied.
+      var transfer = requestOptions && Array.isArray(requestOptions.transfer) ? requestOptions.transfer : [];
       var id = state.nextId++;
       return new Promise(function (resolve, reject) {
         var timer = win.setTimeout(function () {
@@ -291,7 +557,7 @@
         }, timeoutMs);
         state.pending[id] = { resolve: resolve, reject: reject, timer: timer };
         try {
-          state.port.postMessage({ id: id, method: method, params: params === undefined ? {} : params });
+          state.port.postMessage({ id: id, method: method, params: params === undefined ? {} : params }, transfer);
         } catch (err) {
           delete state.pending[id];
           win.clearTimeout(timer);
@@ -300,10 +566,12 @@
       });
     }
 
+    function notConnected() {
+      return new RanteError('not_connected', 'Call Rante.init() and wait for it before calling the host.');
+    }
+
     function requirePermission(scope) {
-      if (state.status !== 'connected') {
-        return new RanteError('not_connected', 'Call Rante.init() and wait for it before calling the host.');
-      }
+      if (state.status !== 'connected') return notConnected();
       if (state.info.permissions.indexOf(scope) < 0) {
         return new RanteError('permission_denied', 'This app does not have the "' + scope + '" permission. ' +
           'Add it to "permissions" in manifest.json; the tenant\'s admin approves it when installing the app.');
@@ -398,6 +666,162 @@
       return request('navigation.open', { url: url, target: target }).then(function () {});
     }
 
+    // ---- Rante Graph (graph.request) ----
+
+    /** Checks a Graph call before anything is sent: the connection, the path and, for routes the SDK knows, the permission. */
+    function graphCheck(method, path, options) {
+      if (state.status !== 'connected') return notConnected();
+      var problem = invalid(optionsProblem(options) || graphPathProblem(path) || graphQueryProblem(options ? options.query : undefined));
+      if (problem) return problem;
+      var scope = graphScope(method, path);
+      // A path the SDK does not know still goes to the host, which answers not_supported unless it can call it.
+      return scope ? requirePermission(scope) : null;
+    }
+
+    /**
+     * Sends one graph.request. body is JSON (POST, PUT and PATCH); file is { name, type, data } with a buffer the SDK
+     * owns and transfers (POST, without a body).
+     */
+    function graphSend(method, path, body, file, graphOptions, defaultTimeoutMs) {
+      var options = graphOptions === undefined || graphOptions === null ? {} : graphOptions;
+      var denied = graphCheck(method, path, options);
+      if (denied) return Promise.reject(denied);
+      var params = { method: method, path: path };
+      if (options.query !== undefined) params.query = options.query;
+      if (body !== undefined) {
+        var json = toJson(body);
+        if (json === undefined) return Promise.reject(invalid('body must be a JSON value (not undefined, a function or a value with cycles).'));
+        var size = utf8Length(json);
+        if (size > GRAPH_BODY_MAX_BYTES) {
+          return Promise.reject(invalid('body is ' + size + ' bytes as JSON; the limit is ' + GRAPH_BODY_MAX_BYTES + ' (256 KiB).'));
+        }
+        params.body = JSON.parse(json);
+      }
+      if (file) params.file = file;
+      var timeoutMs = typeof options.timeoutMs === 'number' && options.timeoutMs > 0 ? options.timeoutMs : defaultTimeoutMs;
+      return request('graph.request', params, { timeoutMs: timeoutMs, transfer: file ? [file.data] : [] }).then(readGraphResponse);
+    }
+
+    /** A file upload is a POST that carries the file and no JSON body. */
+    function graphUpload(path, file, uploadOptions) {
+      var options = uploadOptions === undefined || uploadOptions === null ? {} : uploadOptions;
+      var denied = graphCheck('POST', path, options);
+      if (denied) return Promise.reject(denied);
+      return readUploadFile(file, options).then(function (read) {
+        return graphSend('POST', path, undefined, read, { query: options.query, timeoutMs: options.timeoutMs }, FILE_REQUEST_TIMEOUT_MS);
+      });
+    }
+
+    var graph = {
+      get: function (path, options) { return graphSend('GET', path, undefined, null, options, DEFAULT_REQUEST_TIMEOUT_MS); },
+      post: function (path, body, options) { return graphSend('POST', path, body, null, options, DEFAULT_REQUEST_TIMEOUT_MS); },
+      patch: function (path, body, options) { return graphSend('PATCH', path, body, null, options, DEFAULT_REQUEST_TIMEOUT_MS); },
+      put: function (path, body, options) { return graphSend('PUT', path, body, null, options, DEFAULT_REQUEST_TIMEOUT_MS); },
+      delete: function (path, options) { return graphSend('DELETE', path, undefined, null, options, DEFAULT_REQUEST_TIMEOUT_MS); },
+      download: function (path, options) { return graphSend('GET', path, undefined, null, options, FILE_REQUEST_TIMEOUT_MS); },
+      upload: graphUpload
+    };
+
+    // ---- App storage (appdata.*) ----
+
+    /** Checks an app storage call before anything is sent: the connection, the scope and its permission. */
+    function dataCheck(scope) {
+      if (state.status !== 'connected') return notConnected();
+      if (typeof scope !== 'string' || !has(DATA_SCOPES, scope)) {
+        return invalid('scope must be "user" (the data of the person using the app) or "tenant" (shared by everyone ' +
+          'in the company who uses it).');
+      }
+      return requirePermission(DATA_SCOPES[scope]);
+    }
+
+    function dataGet(scope, key) {
+      var problem = dataCheck(scope) || invalid(dataKeyProblem(key));
+      if (problem) return Promise.reject(problem);
+      return request('appdata.get', { scope: scope, key: key }).then(readDataItem);
+    }
+
+    function dataGetMany(scope, keys) {
+      var problem = dataCheck(scope) || invalid(dataKeysProblem(keys));
+      if (problem) return Promise.reject(problem);
+      return request('appdata.getMany', { scope: scope, keys: keys.slice() }).then(function (result) {
+        return itemsOf(result).map(readDataItem).filter(Boolean);
+      });
+    }
+
+    function dataSet(scope, key, value, setOptions) {
+      var options = setOptions === undefined || setOptions === null ? {} : setOptions;
+      var problem = dataCheck(scope) || invalid(dataKeyProblem(key) || optionsProblem(setOptions) || preconditionProblem(options, true));
+      if (problem) return Promise.reject(problem);
+      var json = toJson(value);
+      if (json === undefined) return Promise.reject(invalid('value must be a JSON value (not undefined, a function or a value with cycles).'));
+      var size = utf8Length(json);
+      if (size > DATA_VALUE_MAX_BYTES) {
+        return Promise.reject(invalid('value is ' + size + ' bytes as JSON; the limit is ' + DATA_VALUE_MAX_BYTES + ' (64 KiB).'));
+      }
+      // What is sent is what Rante stores and get returns: the value as JSON (dates become strings, and so on).
+      var params = { scope: scope, key: key, value: JSON.parse(json) };
+      if (options.ifMatch !== undefined) params.ifMatch = options.ifMatch;
+      if (options.ifNoneMatch !== undefined) params.ifNoneMatch = options.ifNoneMatch;
+      return request('appdata.set', params).then(function (result) {
+        if (!isObject(result) || typeof result.etag !== 'string') {
+          throw new RanteError('host_error', 'The Rante host returned an invalid app storage answer.');
+        }
+        return { etag: result.etag, updatedAt: typeof result.updatedAt === 'string' ? result.updatedAt : '' };
+      });
+    }
+
+    function dataDelete(scope, key, deleteOptions) {
+      var options = deleteOptions === undefined || deleteOptions === null ? {} : deleteOptions;
+      var problem = dataCheck(scope) || invalid(dataKeyProblem(key) || optionsProblem(deleteOptions) || preconditionProblem(options, false));
+      if (problem) return Promise.reject(problem);
+      var params = { scope: scope, key: key };
+      if (options.ifMatch !== undefined) params.ifMatch = options.ifMatch;
+      return request('appdata.delete', params).then(function () {});
+    }
+
+    function dataList(scope, listOptions) {
+      var options = listOptions === undefined || listOptions === null ? {} : listOptions;
+      var problem = dataCheck(scope) || invalid(optionsProblem(listOptions) || dataListProblem(options));
+      if (problem) return Promise.reject(problem);
+      var params = { scope: scope };
+      if (options.prefix !== undefined) params.prefix = options.prefix;
+      if (options.cursor !== undefined && options.cursor !== null) params.cursor = options.cursor;
+      if (options.limit !== undefined) params.limit = options.limit;
+      return request('appdata.list', params).then(function (result) {
+        return {
+          items: itemsOf(result).map(readDataEntry).filter(Boolean),
+          cursor: isObject(result) && typeof result.cursor === 'string' && result.cursor ? result.cursor : null
+        };
+      });
+    }
+
+    function dataUsage() {
+      if (state.status !== 'connected') return Promise.reject(notConnected());
+      var granted = state.info.permissions;
+      if (granted.indexOf(DATA_SCOPES.user) < 0 && granted.indexOf(DATA_SCOPES.tenant) < 0) {
+        return Promise.reject(new RanteError('permission_denied', 'This app has neither the "appdata.user" nor the ' +
+          '"appdata.tenant" permission. Add one to "permissions" in manifest.json; the tenant\'s admin approves it when ' +
+          'installing the app.'));
+      }
+      return request('appdata.usage', {}).then(function (result) {
+        var out = {};
+        if (isObject(result) && isObject(result.tenant)) out.tenant = readUsage(result.tenant);
+        if (isObject(result) && isObject(result.user)) out.user = readUsage(result.user);
+        return out;
+      });
+    }
+
+    var data = {
+      get: dataGet,
+      getMany: dataGetMany,
+      set: dataSet,
+      delete: dataDelete,
+      list: dataList,
+      usage: dataUsage
+    };
+
+    // ---- The frame ----
+
     function resize(height) {
       var h = typeof height === 'number' ? height : documentHeight(win);
       if (!(h >= 0) || h > 100000) return Promise.reject(new RanteError('invalid_request', 'height must be between 0 and 100000 pixels.'));
@@ -486,6 +910,8 @@
       getAccessToken: getAccessToken,
       notify: notify,
       openUrl: openUrl,
+      graph: graph,
+      data: data,
       resize: resize,
       setTitle: setTitle,
       ready: ready,
@@ -513,6 +939,8 @@
       getAccessToken: unavailable,
       notify: unavailable,
       openUrl: unavailable,
+      graph: { get: unavailable, post: unavailable, patch: unavailable, put: unavailable, delete: unavailable, download: unavailable, upload: unavailable },
+      data: { get: unavailable, getMany: unavailable, set: unavailable, delete: unavailable, list: unavailable, usage: unavailable },
       resize: unavailable,
       setTitle: unavailable,
       ready: unavailable,
@@ -533,10 +961,15 @@
       DEFAULT_HOST_ORIGINS: DEFAULT_HOST_ORIGINS,
       HELLO_INTERVAL_MS: HELLO_INTERVAL_MS,
       FRAME_PARAM: FRAME_PARAM,
+      GRAPH_ROUTES: GRAPH_ROUTES,
       normalizeHostOrigins: normalizeHostOrigins,
       readFrameToken: readFrameToken,
       readConnectInfo: readConnectInfo,
-      randomId: randomId
+      randomId: randomId,
+      toError: toError,
+      graphPathProblem: graphPathProblem,
+      graphScope: graphScope,
+      dataKeyProblem: dataKeyProblem
     }
   };
 });

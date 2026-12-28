@@ -1,4 +1,4 @@
-/*! Rante Apps host bridge 0.2.0 - https://github.com/rante-corporation/rante-apps-sdk - MIT License
+/*! Rante Apps host bridge 0.3.0 - https://github.com/rante-corporation/rante-apps-sdk - MIT License
  * The host side of the Rante Apps protocol (docs/protocol.md): the page that embeds an app's iframe answers the app's
  * requests here. This is the reference implementation Rante's own pages follow, and what the SDK is tested against.
  * Every request is checked against the permissions the tenant granted, whatever the app claims.
@@ -21,6 +21,10 @@
  *     app: { id: appId, version }, permissions: ['user.read'], host: { name: 'portal' }, handlers, onEvent
  *   });
  *   iframeElement.src = target.src;
+ *
+ * Developing an app outside Rante: RanteHost.createMemoryAppData().handlers answer Rante.data from memory, with the
+ * limits of Rante's own app storage. Without a 'graph.request' handler the bridge answers Rante.graph with
+ * not_supported: there is no Rante backend behind it.
  */
 (function (root, factory) {
   'use strict';
@@ -30,11 +34,12 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  var VERSION = '0.2.0';
+  var VERSION = '0.3.0';
   var PROTOCOL_VERSION = 1;
   var APP_ORIGIN = /^https:\/\/[a-z0-9.-]+(:\d{1,5})?$/;
   var DEV_APP_ORIGIN = /^http:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?$/;
-  var ERROR_CODES = ['permission_denied', 'not_supported', 'invalid_request', 'rate_limited', 'unavailable', 'host_error'];
+  var ERROR_CODES = ['permission_denied', 'not_supported', 'invalid_request', 'rate_limited', 'unavailable', 'host_error',
+    'conflict', 'quota_exceeded'];
   var NOTIFICATION_KINDS = ['info', 'success', 'warning', 'error'];
 
   /** Bundle apps: the gallery's host names, the AppId format, the version path segment and the query parameter. */
@@ -53,17 +58,73 @@
   var BUNDLE_SANDBOX = ['allow-scripts', 'allow-forms', 'allow-popups', 'allow-modals', 'allow-downloads'];
   var EXTERNAL_SANDBOX = ['allow-scripts', 'allow-same-origin', 'allow-forms', 'allow-popups', 'allow-popups-to-escape-sandbox', 'allow-downloads'];
 
-  /** Which permission each method needs. Methods not listed here need none. */
+  /**
+   * Which permission each method needs. Methods not listed here need none, except graph.request (by its path, see
+   * graphScope) and appdata.* (by their scope, see DATA_SCOPES).
+   */
   var METHOD_SCOPES = {
     'auth.getToken': 'auth.token',
     'notifications.show': 'notifications',
     'navigation.open': 'navigation'
   };
   var FRAME_METHODS = ['frame.ready', 'frame.resize', 'frame.setTitle'];
-  var HANDLED_METHODS = ['context.get', 'auth.getToken', 'notifications.show', 'navigation.open'];
+  var DATA_METHODS = ['appdata.get', 'appdata.getMany', 'appdata.set', 'appdata.delete', 'appdata.list'];
+  var HANDLED_METHODS = ['context.get', 'auth.getToken', 'notifications.show', 'navigation.open', 'graph.request']
+    .concat(DATA_METHODS, ['appdata.usage']);
+
+  /**
+   * graph.request: the path is relative to /v1.0/tenants/{tenant}, where the tenant is the host's own (the person's
+   * session), never the app's choice. Its first segment decides the permission: [for GET, for the other methods];
+   * a person's departments (/me/departments, /users/{id}/departments) need graph:departments.read. Any other first
+   * segment is not_supported. Rante checks the approval and the route again on its own servers, and runs every call as
+   * the person using the app.
+   */
+  var GRAPH_ROUTES = {
+    me: ['graph:me.read', 'graph:me.read'],
+    users: ['graph:users.read', 'graph:users.read'],
+    groups: ['graph:groups.read', 'graph:groups.read'],
+    departments: ['graph:departments.read', 'graph:departments.read'],
+    legalEntities: ['graph:legalentities.read', 'graph:legalentities.read'],
+    drive: ['graph:drive.read', 'graph:drive.write'],
+    'storage-accounts': ['graph:drive.read', 'graph:drive.write']
+  };
+  var GRAPH_METHODS = ['GET', 'POST', 'PATCH', 'PUT', 'DELETE'];
+  var GRAPH_BODY_METHODS = ['POST', 'PATCH', 'PUT'];
+  var GRAPH_PATH_MAX = 2048;
+  var GRAPH_BODY_MAX_BYTES = 262144;   // 256 KiB of JSON, as UTF-8
+  var GRAPH_FILE_MAX_BYTES = 20971520; // 20 MiB
+  var NO_GRAPH_BACKEND = 'This host has no Rante backend, so it cannot call Rante Graph. Rante.graph works when the ' +
+    'app is opened from My apps in the Rante Portal.';
+
+  /** App storage: the permission of each scope, and the limits of Rante's store (createMemoryAppData applies them). */
+  var DATA_SCOPES = { user: 'appdata.user', tenant: 'appdata.tenant' };
+  var DATA_KEY = /^[A-Za-z0-9._:\/-]{1,200}$/;
+  var DATA_PREFIX = /^[A-Za-z0-9._:\/-]{0,200}$/;
+  var APPDATA_LIMITS = Object.freeze({
+    valueBytes: 65536,
+    keyLength: 200,
+    tenantBytes: 52428800,
+    tenantKeys: 20000,
+    userBytes: 5242880,
+    userKeys: 2000,
+    installationBytes: 262144000,
+    getMany: 50,
+    listPage: 100
+  });
+  /** The limits createMemoryAppData lets a developer lower, to see how the app handles quota_exceeded. */
+  var QUOTA_LIMITS = ['tenantBytes', 'tenantKeys', 'userBytes', 'userKeys', 'installationBytes'];
+  var BASE64URL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
 
   function isObject(value) {
     return value !== null && typeof value === 'object' && !Array.isArray(value);
+  }
+
+  function has(object, key) {
+    return Object.prototype.hasOwnProperty.call(object, key);
+  }
+
+  function isArrayBuffer(value) {
+    return Object.prototype.toString.call(value) === '[object ArrayBuffer]';
   }
 
   function hostError(code, message) {
@@ -79,6 +140,58 @@
     } catch (err) {
       return null;
     }
+  }
+
+  /** The length of a string in UTF-8 bytes. */
+  function utf8Length(value) {
+    var bytes = 0;
+    for (var i = 0; i < value.length; i++) {
+      var c = value.charCodeAt(i);
+      if (c < 0x80) bytes += 1;
+      else if (c < 0x800) bytes += 2;
+      else if (c >= 0xd800 && c <= 0xdbff && i + 1 < value.length && (value.charCodeAt(i + 1) & 0xfc00) === 0xdc00) {
+        bytes += 4;
+        i++;
+      } else bytes += 3;
+    }
+    return bytes;
+  }
+
+  /** A value as JSON text, or undefined when it is not JSON (undefined, a function, a cycle, a BigInt). */
+  function toJson(value) {
+    try {
+      var json = JSON.stringify(value);
+      return typeof json === 'string' ? json : undefined;
+    } catch (err) {
+      return undefined;
+    }
+  }
+
+  function base64url(bytes) {
+    var out = '';
+    for (var i = 0; i < bytes.length; i += 3) {
+      var n = (bytes[i] << 16) | ((bytes[i + 1] || 0) << 8) | (bytes[i + 2] || 0);
+      out += BASE64URL.charAt((n >> 18) & 63) + BASE64URL.charAt((n >> 12) & 63);
+      if (i + 1 < bytes.length) out += BASE64URL.charAt((n >> 6) & 63);
+      if (i + 2 < bytes.length) out += BASE64URL.charAt(n & 63);
+    }
+    return out;
+  }
+
+  function fromBase64url(value) {
+    var bytes = [];
+    var buffer = 0;
+    var bits = 0;
+    for (var i = 0; i < value.length; i++) {
+      buffer = (buffer << 6) | BASE64URL.indexOf(value.charAt(i));
+      bits += 6;
+      if (bits >= 8) {
+        bits -= 8;
+        bytes.push((buffer >> bits) & 255);
+        buffer &= (1 << bits) - 1;
+      }
+    }
+    return bytes;
   }
 
   /** A bundle app's gallery label: its AppId as 32 lower-case hex digits, or null when the AppId is not a GUID. */
@@ -117,6 +230,165 @@
     return { src: url.href, appOrigin: origin, frameToken: token };
   }
 
+  // ---- Rante Graph and app storage: the checks, the same as the SDK's (rante-sdk.js) ----
+
+  /** Why a Rante Graph path cannot be sent, or null. Nothing in it may step out of /v1.0/tenants/{tenant}. */
+  function graphPathProblem(path) {
+    if (typeof path !== 'string' || path.length < 2 || path.length > GRAPH_PATH_MAX || path.charAt(0) !== '/') {
+      return 'path must start with "/": it is relative to /v1.0/tenants/{tenant}, for example "/me" (at most ' +
+        GRAPH_PATH_MAX + ' characters).';
+    }
+    if (!/^[\x21-\x7e]+$/.test(path)) {
+      return 'path must be printable ASCII without spaces; encode names and IDs in it with encodeURIComponent.';
+    }
+    if (/\/\/|\.\.|\\|#|\?|%2f|%5c|%2e/i.test(path) || /\/\.(\/|$)/.test(path) || path.charAt(path.length - 1) === '/') {
+      return 'path must not contain "//", "..", a "." segment, "\\", "#", "?" or an encoded "/", "\\" or ".", and ' +
+        'must not end with "/" (pass query parameters in query).';
+    }
+    return null;
+  }
+
+  /** The permission a Rante Graph request needs, or null when apps cannot call the path through Rante. */
+  function graphScope(method, path) {
+    var segments = typeof path === 'string' ? path.split('/') : [];
+    var first = segments[1];
+    if (typeof first !== 'string' || !has(GRAPH_ROUTES, first)) return null;
+    // A person's departments: /me/departments and /users/{id}/departments.
+    if ((first === 'me' && segments[2] === 'departments') || (first === 'users' && segments[3] === 'departments')) {
+      return 'graph:departments.read';
+    }
+    return GRAPH_ROUTES[first][method === 'GET' ? 0 : 1];
+  }
+
+  function graphQueryProblem(query) {
+    if (query === undefined) return null;
+    if (!isObject(query)) return 'query must be an object of parameter names and values.';
+    var names = Object.keys(query);
+    if (names.length > 50) return 'query has more than 50 parameters.';
+    for (var i = 0; i < names.length; i++) {
+      var value = query[names[i]];
+      if (names[i].length === 0 || names[i].length > 100) return 'A query parameter name is 1 to 100 characters.';
+      if (!(typeof value === 'string' && value.length <= 2048) && !(typeof value === 'number' && isFinite(value)) &&
+          typeof value !== 'boolean') {
+        return 'query.' + names[i] + ' must be a string of at most 2048 characters, a number or a boolean.';
+      }
+    }
+    return null;
+  }
+
+  /** Why an upload's file name or media type cannot be sent, or null. */
+  function fileProblem(name, type) {
+    if (typeof name !== 'string' || name.length === 0 || name.length > 255 || /[\x00-\x1f\x7f\/\\]/.test(name)) {
+      return 'The file needs a name of 1 to 255 characters without "/", "\\" or control characters.';
+    }
+    if (typeof type !== 'string' || !/^[\x20-\x7e]{1,255}$/.test(type)) return 'The file\'s type must be a media type such as "text/plain".';
+    return null;
+  }
+
+  /** A JSON body only with POST, PUT or PATCH; a file only with POST; never both. */
+  function graphParamsProblem(params) {
+    if (GRAPH_METHODS.indexOf(params.method) < 0) return 'method must be GET, POST, PATCH, PUT or DELETE.';
+    var problem = graphPathProblem(params.path) || graphQueryProblem(params.query);
+    if (problem) return problem;
+    if (params.body !== undefined && params.file !== undefined) return 'Send a body or a file, not both.';
+    if (params.body !== undefined) {
+      if (GRAPH_BODY_METHODS.indexOf(params.method) < 0) return 'A ' + params.method + ' request has no body.';
+      var json = toJson(params.body);
+      if (json === undefined) return 'body must be a JSON value.';
+      if (utf8Length(json) > GRAPH_BODY_MAX_BYTES) return 'body is larger than 256 KiB as JSON.';
+    }
+    if (params.file !== undefined) {
+      if (params.method !== 'POST') return 'Only a POST request carries a file.';
+      if (!isObject(params.file) || !isArrayBuffer(params.file.data)) return 'file must be { name, type, data: ArrayBuffer }.';
+      if (params.file.data.byteLength > GRAPH_FILE_MAX_BYTES) return 'file is larger than 20 MiB.';
+      return fileProblem(params.file.name, params.file.type);
+    }
+    return null;
+  }
+
+  function dataKeyProblem(key) {
+    if (typeof key !== 'string' || !DATA_KEY.test(key) || key.charAt(0) === '/' || key.indexOf('//') >= 0) {
+      return 'A key is 1 to 200 characters of A-Z, a-z, 0-9, ".", "_", ":", "/" and "-", with no "/" at the start ' +
+        'and no "//".';
+    }
+    return null;
+  }
+
+  function dataKeysProblem(keys) {
+    if (!Array.isArray(keys) || keys.length === 0 || keys.length > APPDATA_LIMITS.getMany) {
+      return 'keys must be an array of 1 to ' + APPDATA_LIMITS.getMany + ' keys.';
+    }
+    for (var i = 0; i < keys.length; i++) {
+      var problem = dataKeyProblem(keys[i]);
+      if (problem) return problem;
+    }
+    return null;
+  }
+
+  function dataValueProblem(value) {
+    var json = toJson(value);
+    if (json === undefined) return 'value must be a JSON value.';
+    return utf8Length(json) > APPDATA_LIMITS.valueBytes ? 'value is larger than 64 KiB as JSON.' : null;
+  }
+
+  /** ifMatch (set and delete) and ifNoneMatch (set only). */
+  function preconditionProblem(params, forSet) {
+    if (params.ifMatch !== undefined &&
+        (typeof params.ifMatch !== 'string' || params.ifMatch.length === 0 || params.ifMatch.length > 64)) {
+      return 'ifMatch must be the etag of the item.';
+    }
+    if (params.ifNoneMatch !== undefined && (!forSet || params.ifNoneMatch !== '*')) {
+      return forSet ? 'ifNoneMatch can only be "*".' : 'delete takes no ifNoneMatch.';
+    }
+    if (params.ifMatch !== undefined && params.ifNoneMatch !== undefined) return 'Use ifMatch or ifNoneMatch, not both.';
+    return null;
+  }
+
+  function dataListProblem(params) {
+    if (params.prefix !== undefined &&
+        (typeof params.prefix !== 'string' || !DATA_PREFIX.test(params.prefix) || params.prefix.charAt(0) === '/')) {
+      return 'prefix must be the start of a key.';
+    }
+    if (params.cursor !== undefined && params.cursor !== null &&
+        (typeof params.cursor !== 'string' || params.cursor.length === 0 || params.cursor.length > 1024)) {
+      return 'cursor must be the cursor of the previous page.';
+    }
+    if (params.limit !== undefined && (typeof params.limit !== 'number' || Math.floor(params.limit) !== params.limit ||
+        params.limit < 1 || params.limit > APPDATA_LIMITS.listPage)) {
+      return 'limit must be a whole number from 1 to ' + APPDATA_LIMITS.listPage + '.';
+    }
+    return null;
+  }
+
+  /**
+   * What a request needs before its params are checked in full: { scopes } (any one of them is enough; an empty list
+   * needs none), or { error } when it is refused first. For graph.request the method and path come first, then the
+   * route (not_supported), then the permission.
+   */
+  function requestScopes(method, params) {
+    if (has(METHOD_SCOPES, method)) return { scopes: [METHOD_SCOPES[method]] };
+    if (method === 'graph.request') {
+      if (!isObject(params) || GRAPH_METHODS.indexOf(params.method) < 0) {
+        return { error: { code: 'invalid_request', message: 'method must be GET, POST, PATCH, PUT or DELETE.' } };
+      }
+      var problem = graphPathProblem(params.path);
+      if (problem) return { error: { code: 'invalid_request', message: problem } };
+      var scope = graphScope(params.method, params.path);
+      if (!scope) {
+        return { error: { code: 'not_supported', message: 'Apps cannot call /' + params.path.split('/')[1] + ' through Rante.' } };
+      }
+      return { scopes: [scope] };
+    }
+    if (method === 'appdata.usage') return { scopes: [DATA_SCOPES.user, DATA_SCOPES.tenant] };
+    if (DATA_METHODS.indexOf(method) >= 0) {
+      if (!isObject(params) || typeof params.scope !== 'string' || !has(DATA_SCOPES, params.scope)) {
+        return { error: { code: 'invalid_request', message: 'scope must be "user" or "tenant".' } };
+      }
+      return { scopes: [DATA_SCOPES[params.scope]] };
+    }
+    return { scopes: [] };
+  }
+
   /** Validates a request's params. Returns an error message, or null when they are acceptable. */
   function paramsProblem(method, params) {
     if (!isObject(params)) return 'params must be an object.';
@@ -131,6 +403,18 @@
       case 'navigation.open':
         if (typeof params.url !== 'string' || params.url.length > 2048 || !/^https:\/\//.test(params.url)) return 'url must be an https:// address.';
         return params.target === 'blank' || params.target === 'self' ? null : 'target must be blank or self.';
+      case 'graph.request':
+        return graphParamsProblem(params);
+      case 'appdata.get':
+        return dataKeyProblem(params.key);
+      case 'appdata.getMany':
+        return dataKeysProblem(params.keys);
+      case 'appdata.set':
+        return dataKeyProblem(params.key) || dataValueProblem(params.value) || preconditionProblem(params, true);
+      case 'appdata.delete':
+        return dataKeyProblem(params.key) || preconditionProblem(params, false);
+      case 'appdata.list':
+        return dataListProblem(params);
       default:
         return null;
     }
@@ -154,6 +438,81 @@
       out.tenant = { id: typeof tenant.id === 'string' ? tenant.id : undefined, name: typeof tenant.name === 'string' ? tenant.name : undefined };
     }
     return out;
+  }
+
+  /** A graph.request handler's answer as the app gets it: Rante Graph's status, and its JSON body or file. */
+  function graphResult(result) {
+    if (!isObject(result) || typeof result.status !== 'number' || Math.floor(result.status) !== result.status ||
+        result.status < 100 || result.status > 599) {
+      throw hostError('host_error', 'The host could not complete the Rante Graph request.');
+    }
+    var out = { status: result.status };
+    if (result.body !== undefined) out.body = result.body;
+    if (result.file !== undefined) {
+      var file = result.file;
+      if (!isObject(file) || !isArrayBuffer(file.data) || typeof file.name !== 'string' || typeof file.type !== 'string') {
+        throw hostError('host_error', 'The host could not complete the Rante Graph request.');
+      }
+      out.file = { name: file.name, type: file.type, data: file.data };
+    }
+    return out;
+  }
+
+  function dataItem(item) {
+    if (!isObject(item) || typeof item.key !== 'string' || typeof item.etag !== 'string') {
+      throw hostError('host_error', 'The host could not read the app storage.');
+    }
+    return { key: item.key, value: item.value === undefined ? null : item.value, etag: item.etag, updatedAt: String(item.updatedAt || '') };
+  }
+
+  function dataEntry(entry) {
+    if (!isObject(entry) || typeof entry.key !== 'string' || typeof entry.etag !== 'string') {
+      throw hostError('host_error', 'The host could not read the app storage.');
+    }
+    return {
+      key: entry.key,
+      etag: entry.etag,
+      bytes: typeof entry.bytes === 'number' ? entry.bytes : 0,
+      updatedAt: String(entry.updatedAt || '')
+    };
+  }
+
+  function dataUsage(usage) {
+    function count(value) {
+      return typeof value === 'number' && value >= 0 ? value : 0;
+    }
+    return isObject(usage)
+      ? { bytes: count(usage.bytes), keys: count(usage.keys), maxBytes: count(usage.maxBytes), maxKeys: count(usage.maxKeys) }
+      : undefined;
+  }
+
+  /**
+   * An appdata.* handler's answer as the app gets it: only the fields of the protocol leave the host (never who wrote
+   * an item, for example), and usage only for the scopes the tenant granted.
+   */
+  function dataResult(method, result, granted) {
+    var items = isObject(result) && Array.isArray(result.items) ? result.items : [];
+    switch (method) {
+      case 'appdata.get':
+        return result === null || result === undefined ? null : dataItem(result);
+      case 'appdata.getMany':
+        return { items: items.map(dataItem) };
+      case 'appdata.set':
+        if (!isObject(result) || typeof result.etag !== 'string') throw hostError('host_error', 'The host could not write the app storage.');
+        return { etag: result.etag, updatedAt: String(result.updatedAt || '') };
+      case 'appdata.list':
+        return { items: items.map(dataEntry), cursor: isObject(result) && typeof result.cursor === 'string' && result.cursor ? result.cursor : null };
+      case 'appdata.usage': {
+        var out = {};
+        var tenant = dataUsage(isObject(result) ? result.tenant : undefined);
+        var user = dataUsage(isObject(result) ? result.user : undefined);
+        if (tenant && granted.indexOf(DATA_SCOPES.tenant) >= 0) out.tenant = tenant;
+        if (user && granted.indexOf(DATA_SCOPES.user) >= 0) out.user = user;
+        return out;
+      }
+      default:
+        return {};
+    }
   }
 
   /**
@@ -233,11 +592,11 @@
       }
     }
 
-    function respond(target, id, result, error) {
+    function respond(target, id, result, error, transfer) {
       if (target !== port) return; // the connection was replaced meanwhile
       var message = error ? { id: id, error: error } : { id: id, result: result === undefined ? {} : result };
       try {
-        target.postMessage(message);
+        target.postMessage(message, transfer || []);
       } catch (err) {
         target.postMessage({ id: id, error: { code: 'host_error', message: 'The host could not send its answer.' } });
       }
@@ -276,10 +635,14 @@
         respond(current, id, null, { code: 'rate_limited', message: 'Too many requests; slow down.' });
         return;
       }
-      var scope = METHOD_SCOPES[method];
-      if (scope && granted.indexOf(scope) < 0) {
+      var need = requestScopes(method, params);
+      if (need.error) {
+        respond(current, id, null, need.error);
+        return;
+      }
+      if (need.scopes.length && !need.scopes.some(function (s) { return granted.indexOf(s) >= 0; })) {
         emit('rejected', { method: method, reason: 'permission_denied' });
-        respond(current, id, null, { code: 'permission_denied', message: 'The app does not have the "' + scope + '" permission.' });
+        respond(current, id, null, { code: 'permission_denied', message: 'The app does not have the "' + need.scopes.join('" or "') + '" permission.' });
         return;
       }
       var problem = paramsProblem(method, params);
@@ -296,21 +659,30 @@
       }
       var handler = HANDLED_METHODS.indexOf(method) >= 0 ? handlers[method] : null;
       if (typeof handler !== 'function') {
-        respond(current, id, null, { code: 'not_supported', message: 'This Rante host does not support "' + method + '".' });
+        respond(current, id, null, {
+          code: 'not_supported',
+          message: method === 'graph.request' ? NO_GRAPH_BACKEND : 'This Rante host does not support "' + method + '".'
+        });
         return;
       }
       var context = { app: { id: app.id, version: app.version }, permissions: granted.slice() };
       Promise.resolve()
         .then(function () { return handler(params, context); })
         .then(function (result) {
+          var transfer = [];
           if (method === 'context.get') result = filterContext(result, granted, { locale: locale, theme: theme });
           else if (method === 'auth.getToken') {
             if (!isObject(result) || typeof result.token !== 'string' || typeof result.expiresOn !== 'number') {
               throw hostError('host_error', 'The host could not issue a token.');
             }
             result = { token: result.token, expiresOn: result.expiresOn };
-          } else result = {};
-          respond(current, id, result);
+          } else if (method === 'graph.request') {
+            result = graphResult(result);
+            // A download's bytes move to the app instead of being copied.
+            if (result.file) transfer.push(result.file.data);
+          } else if (method.indexOf('appdata.') === 0) result = dataResult(method, result, granted);
+          else result = {};
+          respond(current, id, result, null, transfer);
         })
         .catch(function (err) {
           var code = err && ERROR_CODES.indexOf(err.code) >= 0 ? err.code : 'host_error';
@@ -379,6 +751,210 @@
     };
   }
 
+  /** An etag: the 8 bytes of a revision number, big-endian, in base64url without padding (11 characters). */
+  function etagOf(revision) {
+    var bytes = [0, 0, 0, 0, 0, 0, 0, 0];
+    for (var i = 7; i >= 0 && revision > 0; i--) {
+      bytes[i] = revision % 256;
+      revision = Math.floor(revision / 256);
+    }
+    return base64url(bytes);
+  }
+
+  /** A list cursor: the page's last key, in base64url. Apps treat it as opaque. */
+  function encodeCursor(key) {
+    var bytes = [];
+    for (var i = 0; i < key.length; i++) bytes.push(key.charCodeAt(i));
+    return base64url(bytes);
+  }
+
+  /** The key a cursor stands for, or null when it is not a cursor this store gave. */
+  function decodeCursor(cursor) {
+    if (typeof cursor !== 'string' || !/^[A-Za-z0-9_-]{1,300}$/.test(cursor)) return null;
+    var key = String.fromCharCode.apply(null, fromBase64url(cursor));
+    return dataKeyProblem(key) ? null : key;
+  }
+
+  /**
+   * App storage in memory, for developing and testing an app outside Rante: handlers for appdata.* that keep the data
+   * of each AppId in this page, with the limits, preconditions and admin/ rule of Rante's own store. Nothing is kept
+   * when the page closes. Pass the handlers to createBridge or createBundleBridge with the appdata.* permissions.
+   * @param {object} [options] see rante-host.d.ts
+   */
+  function createMemoryAppData(options) {
+    options = isObject(options) ? options : {};
+    var limits = {};
+    Object.keys(APPDATA_LIMITS).forEach(function (name) { limits[name] = APPDATA_LIMITS[name]; });
+    if (isObject(options.limits)) {
+      QUOTA_LIMITS.forEach(function (name) {
+        var value = options.limits[name];
+        if (typeof value === 'number' && value >= 0) limits[name] = Math.min(value, APPDATA_LIMITS[name]);
+      });
+    }
+    Object.freeze(limits);
+    var currentUser = typeof options.userId === 'function' ? options.userId : function () {
+      return typeof options.userId === 'string' && options.userId ? options.userId : 'developer';
+    };
+    var isTenantAdmin = typeof options.tenantAdmin === 'function' ? options.tenantAdmin : function () {
+      return options.tenantAdmin === true;
+    };
+    var now = typeof options.now === 'function' ? options.now : Date.now;
+    var installations = new Map();
+    var revision = 0;
+
+    function emptySpace() {
+      return { items: new Map(), bytes: 0, keys: 0 };
+    }
+
+    /** One installation per AppId: the tenant scope, a user scope per person, and the bytes of both. */
+    function installationOf(context) {
+      var appId = context && isObject(context.app) && typeof context.app.id === 'string' ? context.app.id.toLowerCase() : '';
+      var found = installations.get(appId);
+      if (!found) {
+        found = { bytes: 0, tenant: emptySpace(), users: new Map() };
+        installations.set(appId, found);
+      }
+      return found;
+    }
+
+    function spaceOf(installation, scope) {
+      if (scope === 'tenant') return installation.tenant;
+      var userId = String(currentUser());
+      var found = installation.users.get(userId);
+      if (!found) {
+        found = emptySpace();
+        installation.users.set(userId, found);
+      }
+      return found;
+    }
+
+    /** The handlers can be called without a bridge, so they check their params as the bridge does. */
+    function check(method, params) {
+      var problem = !isObject(params) ? 'params must be an object.'
+        : typeof params.scope !== 'string' || !has(DATA_SCOPES, params.scope) ? 'scope must be "user" or "tenant".'
+          : paramsProblem(method, params);
+      if (problem) throw hostError('invalid_request', problem);
+    }
+
+    function item(entry) {
+      return { key: entry.key, value: JSON.parse(entry.json), etag: entry.etag, updatedAt: entry.updatedAt };
+    }
+
+    function refuseAdminKey(scope, key) {
+      if (scope === 'tenant' && key.indexOf('admin/') === 0 && !isTenantAdmin()) {
+        throw hostError('permission_denied', 'Only a tenant administrator can change keys that start with "admin/" in the tenant scope.');
+      }
+    }
+
+    function refuseStale(entry, params) {
+      if (params.ifNoneMatch === '*' && entry) throw hostError('conflict', 'The key already has a value.');
+      if (params.ifMatch !== undefined && (!entry || entry.etag !== params.ifMatch)) {
+        throw hostError('conflict', entry ? 'The item changed since that etag was read.' : 'The key has no value any more.');
+      }
+    }
+
+    var handlers = {
+      'appdata.get': function (params, context) {
+        check('appdata.get', params);
+        var entry = spaceOf(installationOf(context), params.scope).items.get(params.key);
+        return entry ? item(entry) : null;
+      },
+      'appdata.getMany': function (params, context) {
+        check('appdata.getMany', params);
+        var space = spaceOf(installationOf(context), params.scope);
+        var seen = new Set();
+        var items = [];
+        params.keys.forEach(function (key) {
+          var entry = space.items.get(key);
+          if (entry && !seen.has(key)) items.push(item(entry));
+          seen.add(key);
+        });
+        return { items: items };
+      },
+      'appdata.set': function (params, context) {
+        check('appdata.set', params);
+        refuseAdminKey(params.scope, params.key);
+        var installation = installationOf(context);
+        var space = spaceOf(installation, params.scope);
+        var old = space.items.get(params.key);
+        refuseStale(old, params);
+        var json = JSON.stringify(params.value);
+        var bytes = utf8Length(json);
+        var addedBytes = bytes - (old ? old.bytes : 0);
+        var addedKeys = old ? 0 : 1;
+        var tenant = params.scope === 'tenant';
+        if (addedKeys > 0 && space.keys + addedKeys > (tenant ? limits.tenantKeys : limits.userKeys)) {
+          throw hostError('quota_exceeded', 'The ' + params.scope + ' scope of this app\'s storage has no room for another key.');
+        }
+        if (addedBytes > 0 && space.bytes + addedBytes > (tenant ? limits.tenantBytes : limits.userBytes)) {
+          throw hostError('quota_exceeded', 'The ' + params.scope + ' scope of this app\'s storage is full.');
+        }
+        if (addedBytes > 0 && installation.bytes + addedBytes > limits.installationBytes) {
+          throw hostError('quota_exceeded', 'This app\'s storage is full.');
+        }
+        revision += 1;
+        var entry = { key: params.key, json: json, bytes: bytes, etag: etagOf(revision), updatedAt: new Date(now()).toISOString() };
+        space.items.set(params.key, entry);
+        space.bytes += addedBytes;
+        space.keys += addedKeys;
+        installation.bytes += addedBytes;
+        return { etag: entry.etag, updatedAt: entry.updatedAt };
+      },
+      'appdata.delete': function (params, context) {
+        check('appdata.delete', params);
+        refuseAdminKey(params.scope, params.key);
+        var installation = installationOf(context);
+        var space = spaceOf(installation, params.scope);
+        var old = space.items.get(params.key);
+        refuseStale(old, params);
+        if (old) {
+          space.items.delete(params.key);
+          space.bytes -= old.bytes;
+          space.keys -= 1;
+          installation.bytes -= old.bytes;
+        }
+        return {};
+      },
+      'appdata.list': function (params, context) {
+        check('appdata.list', params);
+        var after = null;
+        if (params.cursor !== undefined && params.cursor !== null) {
+          after = decodeCursor(params.cursor);
+          if (after === null) throw hostError('invalid_request', 'cursor is not a cursor this store gave.');
+        }
+        var prefix = params.prefix || '';
+        var take = params.limit || limits.listPage;
+        var space = spaceOf(installationOf(context), params.scope);
+        // Key order is ordinal (keys are ASCII), as in Rante's store.
+        var keys = Array.from(space.items.keys()).filter(function (key) {
+          return key.indexOf(prefix) === 0 && (after === null || key > after);
+        }).sort();
+        var page = keys.slice(0, take).map(function (key) {
+          var entry = space.items.get(key);
+          return { key: key, etag: entry.etag, bytes: entry.bytes, updatedAt: entry.updatedAt };
+        });
+        // A full page has a cursor, as Rante's store answers; the next page may be empty.
+        return { items: page, cursor: page.length === take ? encodeCursor(page[page.length - 1].key) : null };
+      },
+      'appdata.usage': function (params, context) {
+        var installation = installationOf(context);
+        var user = spaceOf(installation, 'user');
+        return {
+          tenant: { bytes: installation.tenant.bytes, keys: installation.tenant.keys, maxBytes: limits.tenantBytes, maxKeys: limits.tenantKeys },
+          user: { bytes: user.bytes, keys: user.keys, maxBytes: limits.userBytes, maxKeys: limits.userKeys }
+        };
+      }
+    };
+
+    return {
+      handlers: handlers,
+      limits: limits,
+      clear: function () {
+        installations = new Map();
+      }
+    };
+  }
+
   /**
    * The iframe attributes Rante uses for an app. Bundle apps (served from gallerycdn.rante.com) get exactly the
    * gallery's own sandbox flags, without allow-same-origin: they run in an opaque origin and cannot reach rante.com
@@ -401,12 +977,23 @@
     version: VERSION,
     PROTOCOL_VERSION: PROTOCOL_VERSION,
     METHOD_SCOPES: METHOD_SCOPES,
+    GRAPH_ROUTES: GRAPH_ROUTES,
+    APPDATA_LIMITS: APPDATA_LIMITS,
     GALLERY_HOST_SUFFIX: GALLERY_HOST_SUFFIX,
     createBridge: createBridge,
     createBundleBridge: createBundleBridge,
+    createMemoryAppData: createMemoryAppData,
     bundleFrameTarget: bundleFrameTarget,
     galleryOrigin: galleryOrigin,
     frameAttributes: frameAttributes,
-    internals: { filterContext: filterContext, paramsProblem: paramsProblem, galleryLabel: galleryLabel }
+    internals: {
+      filterContext: filterContext,
+      paramsProblem: paramsProblem,
+      galleryLabel: galleryLabel,
+      graphPathProblem: graphPathProblem,
+      graphScope: graphScope,
+      requestScopes: requestScopes,
+      etagOf: etagOf
+    }
   };
 });

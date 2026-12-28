@@ -24,7 +24,8 @@ origin: it cannot read or set any `rante.com` cookie, and its requests to Rante 
 What that means while you build the app:
 
 - `document.cookie`, `localStorage`, `sessionStorage`, IndexedDB, service workers and Web Workers are not available.
-  Keep state in memory, or on your API with a token from `Rante.getAccessToken()`.
+  Keep state in memory, in the app's own storage at Rante with `Rante.data` (the `appdata.user` or `appdata.tenant`
+  permission), or on your API with a token from `Rante.getAccessToken()`.
 - Use hash-based routing (`/#/settings`). `history.pushState` with a new URL is refused in an opaque origin.
   React Router: `createHashRouter`. Vue Router: `createWebHashHistory`. Angular: `withHashLocation()`.
 - Rante opens your page at `?rante_frame=<token>`, and the gallery serves a page only with a valid token. Links between
@@ -116,6 +117,25 @@ An error has an empty `{connect}`, `Cache-Control: no-store`, and no `Access-Con
 Only through the SDK, and only what the tenant's admin granted from the manifest's `permissions` (see
 [manifest.md](manifest.md#permissions)). The host checks every request itself; the SDK's own check is a convenience.
 Everything the host returns is filtered by the granted permissions, whatever the handler produced.
+
+**Data permissions** (`graph:` and `appdata.`, see [manifest.md](manifest.md#data-permissions)) go through the host
+too. Rante sends each Rante Graph or app storage request itself, as the person using the app and in their tenant, and
+passes back only the answer: the app never gets the person's session, cookies or a token for Rante Graph, and cannot
+name another tenant. Rante checks the approval and the route again on its own servers.
+
+Know what a data permission means before you approve one, as an admin, or ask for one, as a publisher:
+
+- **Once an app can read data, its publisher can get it.** The `connect` list in the `Content-Security-Policy`
+  limits only `fetch`, `XMLHttpRequest`, `EventSource` and WebSockets. It does not limit navigation: the app can load
+  another address in its own frame, open a pop-up, or show a link, each with data in the address. The sandbox stops
+  the app from navigating the Rante page itself, not from leaving with what it read.
+- So the safeguards are people: Rante staff review every version of a bundle app, its files included, and the admin
+  approves each data permission. An external app's code is on its publisher's server and can change after review;
+  approve data permissions for an external app only if you trust its publisher.
+- **App storage is the app's, not a boundary between people.** The `tenant` scope is shared by everyone in the
+  tenant who uses the app, and the app decides what it shows to whom. Keep in the `user` scope what only one person
+  should see, and treat the `tenant` scope as readable by every user of the app. Only `admin/` keys in the `tenant`
+  scope are kept for tenant administrators to change.
 
 Tokens from `Rante.getAccessToken()` are issued by `login.rante.com` for the signed-in person, with the app's client
 ID as `aud`. Validate them on your server before trusting anything in them: the signature against the keys at the

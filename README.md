@@ -5,10 +5,10 @@ frame, for the tenants that install them from the Rante marketplace.
 
 | Package | What it is |
 |---|---|
-| [`@rante/sdk`](packages/sdk) | The JavaScript SDK your app uses to talk to Rante: the signed-in person, the tenant, access tokens for your API, notifications, theme. `postMessage` under the hood. |
+| [`@rante/sdk`](packages/sdk) | The JavaScript SDK your app uses to talk to Rante: the signed-in person, the tenant, access tokens for your API, Rante Graph data, the app's own storage, notifications, theme. `postMessage` under the hood. |
 | [`@rante/cli`](packages/cli) | The `rante` command: create `manifest.json`, check your app, and pack a static app into a `.rante` package. |
 
-Both are plain JavaScript with no dependencies. Status: **@rante/sdk 0.2.0 and @rante/cli 0.1.0, not yet on npm.**
+Both are plain JavaScript with no dependencies. Status: **@rante/sdk 0.3.0 and @rante/cli 0.2.0, not yet on npm.**
 Rante's hosting of apps is being built to the design in [docs/](docs); until it is live the SDK has no host to
 connect to.
 
@@ -59,6 +59,8 @@ const host = await Rante.init();
 const user = await Rante.getUser();           // permission "user.read"
 const tenant = await Rante.getTenant();       // permission "tenant.read"
 const { token } = await Rante.getAccessToken(); // permission "auth.token": send it to your API
+const me = await Rante.graph.get('/me');      // permission "graph:me.read": Rante Graph, as the person using the app
+await Rante.data.set('user', 'settings', { compact: true }); // permission "appdata.user": the app's own storage
 ```
 
 ## Documentation
@@ -70,7 +72,8 @@ const { token } = await Rante.getAccessToken(); // permission "auth.token": send
   and cannot reach.
 - [App access tokens](docs/tokens.md): the token `Rante.getAccessToken()` returns, and how your API checks it.
 - [JSON Schema for manifest.json](schema/manifest.schema.json).
-- Examples: [hello-bundle](examples/hello-bundle) (a complete static app) and
+- Examples: [hello-bundle](examples/hello-bundle) (a complete static app),
+  [notes-bundle](examples/notes-bundle) (notes kept with `Rante.data`, a greeting from `Rante.graph`) and
   [hello-external](examples/hello-external).
 
 ## Developing this repository

@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Notes</title>
+  <link rel="stylesheet" href="styles.css">
+  <!-- Bundle apps load scripts only from their own package: no inline scripts, no CDNs. -->
+  <script src="rante-sdk.js"></script>
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1 id="greeting">Connecting to Rante...</h1>
+    <form id="add" hidden>
+      <label for="text">New note</label>
+      <textarea id="text" rows="3" maxlength="2000" required></textarea>
+      <button type="submit">Add note</button>
+    </form>
+    <ul id="notes"></ul>
+    <p id="empty" hidden>No notes yet.</p>
+    <p id="usage"></p>
+    <p id="error" role="alert" hidden></p>
+  </main>
+</body>
+</html>

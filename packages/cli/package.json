@@ -1,6 +1,6 @@
 {
   "name": "@rante/cli",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Command line for Rante apps: create manifest.json, check apps, and pack static apps into .rante packages.",
   "license": "MIT",
   "author": "Rante Corporation",

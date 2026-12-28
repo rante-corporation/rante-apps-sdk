@@ -1,8 +1,57 @@
-// Type definitions for the host bridge of @rante/sdk 0.2.0 (rante-host.js, import '@rante/sdk/host').
+// Type definitions for the host bridge of @rante/sdk 0.3.0 (rante-host.js, import '@rante/sdk/host').
 
 export interface RanteHostHandlerContext {
   app: { id?: string; version?: string };
   permissions: string[];
+}
+
+type MaybePromise<T> = T | Promise<T>;
+
+/** A file in graph.request: an upload's (params.file) or a download's (the result's file). */
+export interface RanteHostFile {
+  name: string;
+  type: string;
+  data: ArrayBuffer;
+}
+
+/** graph.request params, checked by the bridge (method, path, route, permission, body and file rules) before the handler runs. */
+export interface RanteHostGraphParams {
+  method: 'GET' | 'POST' | 'PATCH' | 'PUT' | 'DELETE';
+  /** Relative to /v1.0/tenants/{tenant}; the tenant is the host's (the person's session), never the app's. */
+  path: string;
+  query?: Record<string, string | number | boolean>;
+  /** JSON, only with POST, PATCH or PUT. */
+  body?: unknown;
+  /** Only with POST, never with a body. */
+  file?: RanteHostFile;
+}
+
+/** Rante Graph's answer: any status from 100 to 599 (not only 2xx), with its JSON body or a file. */
+export interface RanteHostGraphResult {
+  status: number;
+  body?: unknown;
+  file?: RanteHostFile;
+}
+
+export interface RanteHostDataItem {
+  key: string;
+  value: unknown;
+  etag: string;
+  updatedAt: string;
+}
+
+export interface RanteHostDataEntry {
+  key: string;
+  etag: string;
+  bytes: number;
+  updatedAt: string;
+}
+
+export interface RanteHostDataUsageScope {
+  bytes: number;
+  keys: number;
+  maxBytes: number;
+  maxKeys: number;
 }
 
 export interface RanteHostHandlers {
@@ -12,6 +61,62 @@ export interface RanteHostHandlers {
     { token: string; expiresOn: number } | Promise<{ token: string; expiresOn: number }>;
   'notifications.show'?(params: { message: string; kind: 'info' | 'success' | 'warning' | 'error' }, ctx: RanteHostHandlerContext): unknown;
   'navigation.open'?(params: { url: string; target: 'blank' | 'self' }, ctx: RanteHostHandlerContext): unknown;
+  /** Without it the bridge answers not_supported (no Rante backend). Throw { code: 'rate_limited' } and so on for relay refusals. */
+  'graph.request'?(params: RanteHostGraphParams, ctx: RanteHostHandlerContext): MaybePromise<RanteHostGraphResult>;
+  /** null when the key has no value. */
+  'appdata.get'?(params: { scope: 'user' | 'tenant'; key: string }, ctx: RanteHostHandlerContext): MaybePromise<RanteHostDataItem | null>;
+  'appdata.getMany'?(params: { scope: 'user' | 'tenant'; keys: string[] }, ctx: RanteHostHandlerContext):
+    MaybePromise<{ items: RanteHostDataItem[] }>;
+  /** Throw { code: 'conflict' } when ifMatch or ifNoneMatch does not hold, { code: 'quota_exceeded' } when full. */
+  'appdata.set'?(params: { scope: 'user' | 'tenant'; key: string; value: unknown; ifMatch?: string; ifNoneMatch?: '*' },
+    ctx: RanteHostHandlerContext): MaybePromise<{ etag: string; updatedAt: string }>;
+  'appdata.delete'?(params: { scope: 'user' | 'tenant'; key: string; ifMatch?: string }, ctx: RanteHostHandlerContext): unknown;
+  'appdata.list'?(params: { scope: 'user' | 'tenant'; prefix?: string; cursor?: string; limit?: number }, ctx: RanteHostHandlerContext):
+    MaybePromise<{ items: RanteHostDataEntry[]; cursor: string | null }>;
+  /** The bridge passes on only the scopes the tenant granted. */
+  'appdata.usage'?(params: Record<string, never>, ctx: RanteHostHandlerContext):
+    MaybePromise<{ tenant?: RanteHostDataUsageScope; user?: RanteHostDataUsageScope }>;
+}
+
+/** The limits of Rante's app storage. Sizes are UTF-8 bytes of the value as JSON. */
+export interface RanteAppDataLimits {
+  /** 65536 */
+  readonly valueBytes: number;
+  /** 200 */
+  readonly keyLength: number;
+  /** 52428800 (50 MiB) */
+  readonly tenantBytes: number;
+  /** 20000 */
+  readonly tenantKeys: number;
+  /** 5242880 (5 MiB) for each person */
+  readonly userBytes: number;
+  /** 2000 for each person */
+  readonly userKeys: number;
+  /** 262144000 (250 MiB) for the whole installation */
+  readonly installationBytes: number;
+  /** 50 keys in one getMany */
+  readonly getMany: number;
+  /** 100 entries in one list page */
+  readonly listPage: number;
+}
+
+export interface RanteMemoryAppDataOptions {
+  /** The person using the app (default 'developer'); a function is asked on every call. */
+  userId?: string | (() => string);
+  /** Whether that person is a tenant administrator, who alone can change tenant keys that start with "admin/". Default false. */
+  tenantAdmin?: boolean | (() => boolean);
+  /** Lower quotas, to see how the app handles quota_exceeded. They can only be lowered. */
+  limits?: Partial<Pick<RanteAppDataLimits, 'tenantBytes' | 'tenantKeys' | 'userBytes' | 'userKeys' | 'installationBytes'>>;
+  now?(): number;
+}
+
+export interface RanteMemoryAppData {
+  /** Pass them in a bridge's handlers. */
+  handlers: Required<Pick<RanteHostHandlers,
+    'appdata.get' | 'appdata.getMany' | 'appdata.set' | 'appdata.delete' | 'appdata.list' | 'appdata.usage'>>;
+  limits: RanteAppDataLimits;
+  /** Forgets every app's data. */
+  clear(): void;
 }
 
 /**
@@ -95,6 +200,9 @@ export interface RanteFrameAttributes {
 export declare const version: string;
 export declare const PROTOCOL_VERSION: number;
 export declare const METHOD_SCOPES: Record<string, string>;
+/** graph.request routes by first path segment: [the permission for GET, the permission for the other methods]. */
+export declare const GRAPH_ROUTES: Readonly<Record<string, [string, string]>>;
+export declare const APPDATA_LIMITS: RanteAppDataLimits;
 /** 'gallerycdn.rante.com' */
 export declare const GALLERY_HOST_SUFFIX: string;
 /** Connects the host page to an external app's iframe (protocol version 1). */
@@ -105,4 +213,6 @@ export declare function createBundleBridge(options: RanteBundleBridgeOptions): R
 export declare function bundleFrameTarget(request: RanteBundleFrameRequest): RanteBundleFrameTarget;
 /** https://{AppId as 32 lower-case hex digits}.gallerycdn.rante.com, or null when appId is not a GUID. */
 export declare function galleryOrigin(appId: string): string | null;
+/** appdata.* handlers that keep data in memory, with the limits and rules of Rante's own app storage. */
+export declare function createMemoryAppData(options?: RanteMemoryAppDataOptions): RanteMemoryAppData;
 export declare function frameAttributes(app: { hosting: 'bundle' | 'external'; permissions?: string[] }): RanteFrameAttributes;

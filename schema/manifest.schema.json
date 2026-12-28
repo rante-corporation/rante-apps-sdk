@@ -48,19 +48,22 @@
     "permissions": {
       "type": "array",
       "uniqueItems": true,
-      "description": "What the app may ask the Rante host for. The tenant's admin approves these when installing the app.",
+      "description": "What the app may ask the Rante host for. The tenant's admin approves these when installing the app. graph: and appdata. are data permissions (Rante.graph, Rante.data); other graph: names are not available to hosted apps yet.",
       "items": {
-        "enum": ["user.read", "user.email", "tenant.read", "auth.token", "notifications", "navigation", "clipboard.write"]
+        "enum": ["user.read", "user.email", "tenant.read", "auth.token", "notifications", "navigation", "clipboard.write",
+          "graph:me.read", "graph:users.read", "graph:groups.read", "graph:departments.read", "graph:legalentities.read",
+          "graph:drive.read", "graph:drive.write", "appdata.user", "appdata.tenant"]
       }
     },
     "connect": {
       "type": "array",
       "maxItems": 20,
       "uniqueItems": true,
-      "description": "Bundle apps only: the origins the app may call with fetch, XHR or WebSockets (its Content-Security-Policy connect-src).",
+      "description": "Bundle apps only: the origins the app may call with fetch, XHR or WebSockets (its Content-Security-Policy connect-src). Not rante.com or its subdomains: call Rante through the host bridge.",
       "items": {
         "type": "string",
-        "pattern": "^(https|wss)://(\\*\\.)?((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?)(?::(\\d{1,5}))?$"
+        "pattern": "^(https|wss)://(\\*\\.)?((?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?)(?::(\\d{1,5}))?$",
+        "not": { "pattern": "^(https|wss)://(\\*\\.)?([a-z0-9.-]*\\.)?rante\\.com(:\\d{1,5})?$" }
       }
     }
   },

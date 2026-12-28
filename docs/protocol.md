@@ -123,9 +123,19 @@ answers each request exactly once:
 | `frame.ready` | none | `{}` | `{}`: the app has loaded; the host hides its loading indicator |
 | `frame.resize` | none | `{ height: 0-100000 }` | `{}`: the frame's content height in CSS pixels |
 | `frame.setTitle` | none | `{ title (0-100 chars) }` | `{}` |
+| `graph.request` | the `graph:` permission of the path | `{ method, path, query?, body?, file? }` | `{ status, body?, file? }`: see [Rante Graph](#rante-graph) |
+| `appdata.get` | `appdata.user` or `appdata.tenant`, by `scope` | `{ scope, key }` | `{ key, value, etag, updatedAt }`, or `null` when the key has no value |
+| `appdata.getMany` | by `scope` | `{ scope, keys (1-50) }` | `{ items: [{ key, value, etag, updatedAt }] }`: the keys that have a value |
+| `appdata.set` | by `scope` | `{ scope, key, value, ifMatch?, ifNoneMatch?: "*" }` | `{ etag, updatedAt }` |
+| `appdata.delete` | by `scope` | `{ scope, key, ifMatch? }` | `{}`, also when the key had no value |
+| `appdata.list` | by `scope` | `{ scope, prefix?, cursor?, limit? (1-100) }` | `{ items: [{ key, etag, bytes, updatedAt }], cursor }` |
+| `appdata.usage` | `appdata.user` or `appdata.tenant` | `{}` | `{ tenant?, user? }`, each `{ bytes, keys, maxBytes, maxKeys }`, for the scopes granted |
 
 The host checks the permission of every request against what the tenant granted, whatever the app claims or the SDK
 checked. Requests over the host's rate (20 per second by default) get `rate_limited`.
+
+A request may transfer an `ArrayBuffer` with the message (the `file` of an upload), and an answer may transfer one
+back (the `file` of a download), so large files are moved rather than copied.
 
 ### Error codes
 
@@ -135,11 +145,93 @@ checked. Requests over the host's rate (20 per second by default) get `rate_limi
 | `not_supported` | this host does not answer the method (see `capabilities`) |
 | `invalid_request` | the params are missing or out of range |
 | `rate_limited` | too many requests; try again later |
-| `unavailable` | the host cannot answer right now (for example tokens are not available yet) |
+| `unavailable` | the host cannot answer right now (for example tokens are not available yet, or the app was removed or this version of it is no longer the one the tenant runs) |
+| `conflict` | app storage: `ifMatch` or `ifNoneMatch` did not hold, because the item changed or already exists |
+| `quota_exceeded` | app storage: the scope or the installation has no room for the write |
 | `host_error` | anything else; the message never carries internal details |
 
-The SDK adds three of its own: `not_in_host` (the page is not in a frame), `not_connected` (a call before `init()`
-finished) and `timeout` (no answer in time: 10 s for the handshake, 15 s per request, 60 s for tokens).
+A code an app does not know (from a newer host) should be treated as `host_error`; the SDK does that. The SDK adds
+three of its own: `not_in_host` (the page is not in a frame), `not_connected` (a call before `init()` finished) and
+`timeout` (no answer in time: 10 s for the handshake, 15 s per request, 60 s for tokens, downloads and uploads).
+
+## Rante Graph
+
+`graph.request` calls Rante Graph as the person using the app, in their tenant. The app never gets their session or
+a token for it: the host sends the request and passes back Rante Graph's answer.
+
+**Paths.** `path` is relative to `/v1.0/tenants/{tenant}`; the host adds the tenant of the person's session, and the
+app cannot name another. Its first segment decides the permission:
+
+| Path | `GET` | `POST`, `PATCH`, `PUT`, `DELETE` |
+|---|---|---|
+| `/me` | `graph:me.read` | (read-only) |
+| `/me/departments`, `/users/{id}/departments` | `graph:departments.read` | (read-only) |
+| `/users` | `graph:users.read` | (read-only) |
+| `/groups` | `graph:groups.read` | (read-only) |
+| `/departments` | `graph:departments.read` | (read-only) |
+| `/legalEntities` | `graph:legalentities.read` | (read-only) |
+| `/drive` | `graph:drive.read` | `graph:drive.write` |
+| `/storage-accounts` | `graph:drive.read` | `graph:drive.write` |
+
+Any other first segment is `not_supported`. A path is 2 to 2048 printable ASCII characters and starts with `/`; it
+has no `//`, no `..` and no `.` segment, no `\`, `#` or `?`, no encoded `.`, `/` or `\` (`%2e`, `%2f`, `%5c`, in any
+case), does not end with `/`, and is never an absolute URL. Encode names and IDs in it with `encodeURIComponent`. A
+path that breaks these rules is `invalid_request`.
+
+**Params.**
+
+| Field | Rules |
+|---|---|
+| `method` | `GET`, `POST`, `PATCH`, `PUT` or `DELETE` |
+| `query` | optional: up to 50 parameters, each a string of at most 2048 characters, a number or a boolean |
+| `body` | optional JSON, only with `POST`, `PATCH` or `PUT`; at most 256 KiB as UTF-8 |
+| `file` | optional `{ name, type, data: ArrayBuffer }`, only with `POST` and never with a `body`; at most 20 MiB; `name` is 1 to 255 characters without `/`, `\` or control characters |
+
+**Result.** `{ status, body?, file? }`: Rante Graph's status code (100 to 599), its JSON body, and for a download the
+file as `{ name, type, data: ArrayBuffer }`. Every answer of Rante Graph, `404` and `403` included, is a result, not
+an error, so the app can tell "not found" from "not allowed". The request fails with an error only when the host or
+Rante refuses to send it: `invalid_request`, `permission_denied`, `not_supported`, `rate_limited` or `unavailable`.
+`Rante.graph.get()` and the other SDK methods return `{ status, ok, body, file }`, where `ok` is a `2xx` status.
+
+Rante checks the tenant's approval and the route again on its own servers. `graph.request` is for the people of the
+tenant: when a guest (someone from another company, signed in to the tenant) uses the app, the Rante host answers
+every `graph.request` with `permission_denied`, whatever the tenant granted. App storage (`appdata.*`) works for
+guests as for anyone else.
+
+`rante-host.js` checks the method, the path and its route, the permission, and the body and file rules before it calls
+its `graph.request` handler. Without one (for example in a page that frames an app while you develop it) it answers
+`not_supported`: it has no Rante backend.
+
+## App storage
+
+The `appdata.*` methods keep the app's own JSON data at Rante, in one of two scopes, the `scope` param of every method
+except `appdata.usage`:
+
+| Scope | Permission | Who shares it | Limit |
+|---|---|---|---|
+| `user` | `appdata.user` | the person using the app: each person has their own | 5 MiB (5,242,880 bytes) and 2,000 keys per person |
+| `tenant` | `appdata.tenant` | everyone in the tenant who uses the app | 50 MiB (52,428,800 bytes) and 20,000 keys |
+
+The whole installation (the tenant scope and every person's) holds at most 250 MiB (262,144,000 bytes). Sizes count
+each value as JSON, in UTF-8 bytes.
+
+- **Keys** are 1 to 200 characters of `A-Z a-z 0-9 . _ : / -`, case-sensitive, with no `/` at the start and no `//`.
+  In the tenant scope, keys that start with `admin/` can be set or deleted only by a tenant administrator; anyone
+  using the app can read them. That is where an app keeps settings the admin chooses.
+- **Values** are any JSON value of at most 64 KiB (65,536 bytes).
+- **Etags.** Every write gives the item a new `etag`, 11 characters of base64url (8 bytes); treat it as opaque. Pass
+  it as `ifMatch` to `appdata.set` or `appdata.delete` to change the item only if nobody changed it since, or pass
+  `ifNoneMatch: "*"` to `appdata.set` to write only a key that has no value. When that does not hold the answer is
+  `conflict`; `ifMatch` on a key without a value is a `conflict` too.
+- **Lists** come in key order (ordinal), up to `limit` (default and at most 100) a page. A full page carries a
+  `cursor`; pass it back to get the next page, which may be empty. Otherwise `cursor` is `null`.
+- **Errors.** A bad key or a value that is too large is `invalid_request`; a write with no room is `quota_exceeded`;
+  an `admin/` key changed by someone else is `permission_denied`; storage of an app that was removed, or of a version
+  the tenant no longer runs, is `unavailable`.
+
+`rante-host.js` checks the scope, its permission, keys, values and preconditions before it calls its `appdata.*`
+handlers. `createMemoryAppData()` gives handlers that keep the data in memory with the same limits and rules, for
+developing an app outside Rante.
 
 ## Events
 
