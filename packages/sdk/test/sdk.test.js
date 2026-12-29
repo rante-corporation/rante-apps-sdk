@@ -545,3 +545,339 @@ test('frameAttributes: bundle frames get the gallery sandbox and no referrer; ex
   assert.equal(external.referrerpolicy, 'strict-origin');
   assert.equal(external.allow, 'clipboard-write');
 });
+
+// Data permissions (0.3.0): Rante Graph through the host (graph.request) and the app's own storage (appdata.*).
+
+test('graph: requests reach the host as the app sent them, and every Rante Graph status is a result', async (t) => {
+  const seen = [];
+  const { sdk } = setup(t, {
+    bridge: {
+      permissions: ['graph:me.read', 'graph:users.read', 'graph:drive.read', 'graph:drive.write'],
+      handlers: {
+        'graph.request': (params, ctx) => {
+          seen.push({ params, app: ctx.app.id });
+          if (params.path === '/users/missing') return { status: 404, body: { error: { code: 'not_found' } } };
+          return { status: 200, body: { path: params.path }, internal: 'dropped' };
+        }
+      }
+    }
+  });
+  await sdk.init();
+  assert.equal(sdk.supports('graph.request'), true);
+  assert.deepEqual(await sdk.graph.get('/me'), { status: 200, ok: true, body: { path: '/me' } });
+  assert.deepEqual(await sdk.graph.get('/users/missing', { query: { $select: 'displayName', $top: 5, count: true } }),
+    { status: 404, ok: false, body: { error: { code: 'not_found' } } });
+  await sdk.graph.post('/drive/items', { name: 'a', when: new Date(0) });
+  await sdk.graph.patch('/drive/items/1', { name: 'b' });
+  await sdk.graph.put('/drive/items/1', { name: 'c' });
+  await sdk.graph.delete('/drive/items/1');
+  assert.deepEqual(seen.map((s) => s.params), [
+    { method: 'GET', path: '/me' },
+    { method: 'GET', path: '/users/missing', query: { $select: 'displayName', $top: 5, count: true } },
+    { method: 'POST', path: '/drive/items', body: { name: 'a', when: '1970-01-01T00:00:00.000Z' } },
+    { method: 'PATCH', path: '/drive/items/1', body: { name: 'b' } },
+    { method: 'PUT', path: '/drive/items/1', body: { name: 'c' } },
+    { method: 'DELETE', path: '/drive/items/1' }
+  ]);
+  assert.equal(seen[0].app, APP.id);
+});
+
+test('graph: the permission follows the route and the method, in the SDK and in the host', async (t) => {
+  const { sdk, events } = setup(t, {
+    bridge: { permissions: ['graph:me.read', 'graph:drive.read'], handlers: { 'graph.request': () => ({ status: 200 }) } }
+  });
+  await sdk.init();
+  await sdk.graph.get('/drive/root/children');
+  await sdk.graph.get('/storage-accounts');
+  await assert.rejects(sdk.graph.post('/drive/items', {}), { code: 'permission_denied' }); // the SDK's check
+  await assert.rejects(sdk.request('graph.request', { method: 'POST', path: '/drive/items', body: {} }), { code: 'permission_denied' });
+  await assert.rejects(sdk.graph.get('/users'), { code: 'permission_denied' });
+  await assert.rejects(sdk.request('graph.request', { method: 'GET', path: '/users' }), { code: 'permission_denied' });
+  // A person's departments need graph:departments.read, not graph:me.read or graph:users.read.
+  await assert.rejects(sdk.graph.get('/me/departments'), { code: 'permission_denied' });
+  await assert.rejects(sdk.request('graph.request', { method: 'GET', path: '/users/u-1/departments' }), { code: 'permission_denied' });
+  assert.ok(events.some((e) => e.type === 'rejected' && e.detail.method === 'graph.request'));
+  // A route apps cannot call still goes to the host, which answers not_supported.
+  await assert.rejects(sdk.graph.get('/roles'), { code: 'not_supported' });
+  await assert.rejects(sdk.graph.get('/legal-entities'), { code: 'not_supported' });
+
+  const { graphScope } = Rante.internals;
+  assert.equal(graphScope('GET', '/legalEntities'), 'graph:legalentities.read');
+  assert.equal(graphScope('GET', '/me/departments'), 'graph:departments.read');
+  assert.equal(graphScope('GET', '/users/u-1/departments'), 'graph:departments.read');
+  assert.equal(graphScope('GET', '/users/u-1'), 'graph:users.read');
+  assert.equal(graphScope('DELETE', '/storage-accounts/a/items/1'), 'graph:drive.write');
+  assert.equal(graphScope('GET', '/legal-entities'), null);
+  assert.equal(RanteHost.internals.graphScope('GET', '/users/u-1/departments'), 'graph:departments.read');
+  assert.deepEqual(Rante.internals.GRAPH_ROUTES, RanteHost.GRAPH_ROUTES);
+});
+
+test('graph: bad paths and params are refused by the SDK and by the host', async (t) => {
+  const { sdk } = setup(t, {
+    bridge: {
+      permissions: ['graph:me.read', 'graph:drive.read', 'graph:drive.write'],
+      handlers: { 'graph.request': () => ({ status: 200 }) },
+      maxRequestsPerSecond: 1000
+    }
+  });
+  await sdk.init();
+  const bad = ['me', '/', '/me/', '//me', '/me/../users', '/drive/./x', '/drive/.', '/drive/%2e%2e/x', '/drive/a%2Fb',
+    '/drive/a%5cb', '/drive/a\\b', '/me#x', '/me?x=1', '/me x', 'https://graph.rante.com/v1.0/me', '/' + 'a'.repeat(2048),
+    '/me\u00e9'];
+  for (const path of bad) {
+    await assert.rejects(sdk.graph.get(path), { code: 'invalid_request' }, path);
+    await assert.rejects(sdk.request('graph.request', { method: 'GET', path }), { code: 'invalid_request' }, path);
+  }
+  await assert.rejects(sdk.graph.post('/drive/items', { big: 'x'.repeat(262144) }), { code: 'invalid_request' });
+  await assert.rejects(sdk.graph.post('/drive/items', () => 1), { code: 'invalid_request' });
+  await assert.rejects(sdk.graph.get('/me', { query: { a: undefined } }), { code: 'invalid_request' });
+  await assert.rejects(sdk.graph.get('/me', 'x'), { code: 'invalid_request' });
+  const file = () => ({ name: 'a.txt', type: 'text/plain', data: new ArrayBuffer(1) });
+  const refused = [
+    { method: 'GET', path: '/me', body: {} }, // a JSON body only with POST, PATCH or PUT
+    { method: 'DELETE', path: '/drive/items/1', body: {} },
+    { method: 'PUT', path: '/drive/items/1', file: file() }, // a file only with POST
+    { method: 'POST', path: '/drive/items', body: {}, file: file() }, // never both
+    { method: 'POST', path: '/drive/items', file: Object.assign(file(), { name: 'a/b.txt' }) },
+    { method: 'POST', path: '/drive/items', file: Object.assign(file(), { data: 'not bytes' }) },
+    { method: 'HEAD', path: '/me' },
+    { method: 'GET', path: '/me', query: { $top: {} } },
+    { method: 'POST', path: '/drive/items', body: { big: 'x'.repeat(262144) } }
+  ];
+  for (const params of refused) {
+    await assert.rejects(sdk.request('graph.request', params), { code: 'invalid_request' }, `${params.method} ${params.path}`);
+  }
+});
+
+test('graph: without a graph.request handler the reference host answers that it has no Rante backend', async (t) => {
+  const { sdk } = setup(t, { bridge: { permissions: ['graph:me.read'] } });
+  await sdk.init();
+  assert.equal(sdk.supports('graph.request'), false);
+  await assert.rejects(sdk.graph.get('/me'), (err) => err.code === 'not_supported' && /no Rante backend/.test(err.message));
+});
+
+test('graph: upload and download move bytes, and the caller keeps its own buffer', async (t) => {
+  let uploaded;
+  const { sdk } = setup(t, {
+    bridge: {
+      permissions: ['graph:drive.read', 'graph:drive.write'],
+      handlers: {
+        'graph.request': (params) => {
+          if (params.method === 'POST') {
+            uploaded = { name: params.file.name, type: params.file.type, bytes: Array.from(new Uint8Array(params.file.data)) };
+            return { status: 201, body: { id: 'f-1' } };
+          }
+          return { status: 200, file: { name: 'report.csv', type: 'text/csv', data: new Uint8Array([97, 44, 98]).buffer } };
+        }
+      }
+    }
+  });
+  await sdk.init();
+  const view = new Uint8Array([1, 2, 3]);
+  assert.deepEqual(await sdk.graph.upload('/drive/root/children', view, { name: 'data.bin' }),
+    { status: 201, ok: true, body: { id: 'f-1' } });
+  assert.deepEqual(uploaded, { name: 'data.bin', type: 'application/octet-stream', bytes: [1, 2, 3] });
+  assert.equal(view.byteLength, 3);
+  const buffer = new Uint8Array([4, 5]).buffer;
+  await sdk.graph.upload('/drive/root/children', buffer, { name: 'b.txt', type: 'text/plain' });
+  assert.equal(buffer.byteLength, 2);
+  assert.deepEqual(uploaded, { name: 'b.txt', type: 'text/plain', bytes: [4, 5] });
+  await sdk.graph.upload('/drive/root/children', new Blob(['hi'], { type: 'text/plain' }), { name: 'hi.txt' });
+  assert.deepEqual(uploaded, { name: 'hi.txt', type: 'text/plain', bytes: [104, 105] });
+  const download = await sdk.graph.download('/drive/items/1/content');
+  assert.equal(download.status, 200);
+  assert.deepEqual([download.file.name, download.file.type], ['report.csv', 'text/csv']);
+  assert.deepEqual(Array.from(new Uint8Array(download.file.data)), [97, 44, 98]);
+
+  await assert.rejects(sdk.graph.upload('/drive/root/children', 'text', { name: 'a.txt' }), { code: 'invalid_request' });
+  await assert.rejects(sdk.graph.upload('/drive/root/children', new Uint8Array(1)), { code: 'invalid_request' }); // no name
+  await assert.rejects(sdk.graph.upload('/drive/root/children', new Uint8Array(1), { name: '../a' }), { code: 'invalid_request' });
+  const huge = { name: 'big.bin', type: '', size: 20971521, arrayBuffer: () => Promise.resolve(new ArrayBuffer(1)) };
+  await assert.rejects(sdk.graph.upload('/drive/root/children', huge), { code: 'invalid_request' });
+});
+
+function setupData(t, options) {
+  options = options || {};
+  const store = RanteHost.createMemoryAppData(options.store);
+  const ctx = setup(t, {
+    bridge: Object.assign({ permissions: ['appdata.user', 'appdata.tenant'], handlers: store.handlers, maxRequestsPerSecond: 1000 },
+      options.bridge)
+  });
+  return Object.assign(ctx, { store });
+}
+
+test('data: set, get, getMany, list and delete, with etags', async (t) => {
+  const { sdk } = setupData(t);
+  await sdk.init();
+  assert.equal(sdk.supports('appdata.set'), true);
+  assert.equal(await sdk.data.get('user', 'settings'), null);
+  const first = await sdk.data.set('user', 'settings', { compact: true, at: new Date(0) });
+  assert.match(first.etag, /^[A-Za-z0-9_-]{11}$/);
+  assert.ok(!Number.isNaN(Date.parse(first.updatedAt)));
+  assert.deepEqual(await sdk.data.get('user', 'settings'),
+    { key: 'settings', value: { compact: true, at: '1970-01-01T00:00:00.000Z' }, etag: first.etag, updatedAt: first.updatedAt });
+  assert.equal(await sdk.data.get('tenant', 'settings'), null); // the scopes are separate
+
+  const second = await sdk.data.set('user', 'settings', { compact: false }, { ifMatch: first.etag });
+  assert.notEqual(second.etag, first.etag);
+  await assert.rejects(sdk.data.set('user', 'settings', {}, { ifMatch: first.etag }), { code: 'conflict' });
+  await assert.rejects(sdk.data.set('user', 'settings', {}, { ifNoneMatch: '*' }), { code: 'conflict' });
+  await assert.rejects(sdk.data.delete('user', 'settings', { ifMatch: first.etag }), { code: 'conflict' });
+  await assert.rejects(sdk.data.set('user', 'new', 1, { ifMatch: first.etag }), { code: 'conflict' }); // no value yet
+
+  await sdk.data.set('user', 'notes/1', 'a', { ifNoneMatch: '*' });
+  await sdk.data.set('user', 'notes/2', ['b']);
+  assert.deepEqual((await sdk.data.getMany('user', ['notes/2', 'missing', 'notes/1'])).map((i) => [i.key, i.value]),
+    [['notes/2', ['b']], ['notes/1', 'a']]);
+  const page = await sdk.data.list('user', { prefix: 'notes/' });
+  assert.deepEqual(page.items.map((e) => [e.key, e.bytes]), [['notes/1', 3], ['notes/2', 5]]);
+  assert.equal(page.cursor, null);
+
+  await sdk.data.delete('user', 'settings', { ifMatch: second.etag });
+  await sdk.data.delete('user', 'settings'); // no value any more: still fine
+  assert.equal(await sdk.data.get('user', 'settings'), null);
+});
+
+test('data: list pages through the keys in order, with a cursor while pages are full', async (t) => {
+  const { sdk } = setupData(t);
+  await sdk.init();
+  for (const key of ['k/c', 'k/a', 'k/e', 'k/b', 'k/d', 'other']) await sdk.data.set('tenant', key, key);
+  const first = await sdk.data.list('tenant', { prefix: 'k/', limit: 2 });
+  assert.deepEqual(first.items.map((e) => e.key), ['k/a', 'k/b']);
+  assert.equal(typeof first.cursor, 'string');
+  const second = await sdk.data.list('tenant', { prefix: 'k/', limit: 2, cursor: first.cursor });
+  assert.deepEqual(second.items.map((e) => e.key), ['k/c', 'k/d']);
+  const third = await sdk.data.list('tenant', { prefix: 'k/', limit: 2, cursor: second.cursor });
+  assert.deepEqual(third, { items: [third.items[0]], cursor: null });
+  assert.equal(third.items[0].key, 'k/e');
+  // A full page has a cursor even when it is the last one; the page after it is empty.
+  const full = await sdk.data.list('tenant', { prefix: 'k/', limit: 5 });
+  assert.equal(full.items.length, 5);
+  assert.deepEqual(await sdk.data.list('tenant', { prefix: 'k/', limit: 5, cursor: full.cursor }), { items: [], cursor: null });
+  assert.equal((await sdk.data.list('tenant')).items.length, 6);
+  await assert.rejects(sdk.data.list('tenant', { cursor: '!!not-a-cursor' }), { code: 'invalid_request' });
+  await assert.rejects(sdk.data.list('tenant', { cursor: 'Lw' }), { code: 'invalid_request' }); // stands for "/", not a key
+});
+
+test('data: keys, values and options are checked by the SDK and by the host', async (t) => {
+  const { sdk } = setupData(t);
+  await sdk.init();
+  for (const key of ['', '/a', 'a//b', 'a b', 'caf\u00e9', 'a'.repeat(201), 'a?b', 1]) {
+    await assert.rejects(sdk.data.get('user', key), { code: 'invalid_request' }, String(key));
+    await assert.rejects(sdk.request('appdata.get', { scope: 'user', key }), { code: 'invalid_request' }, String(key));
+  }
+  assert.equal(Rante.internals.dataKeyProblem('a'.repeat(200)), null);
+  assert.equal(Rante.internals.dataKeyProblem('Notes/2026-12-28_a.b:c'), null);
+  await assert.rejects(sdk.data.get('company', 'a'), { code: 'invalid_request' });
+  await assert.rejects(sdk.request('appdata.get', { scope: 'company', key: 'a' }), { code: 'invalid_request' });
+
+  const largest = 'x'.repeat(65536 - 2); // 65,536 bytes as JSON, with its quotes
+  await sdk.data.set('user', 'big', largest);
+  await assert.rejects(sdk.data.set('user', 'big', largest + 'x'), { code: 'invalid_request' });
+  await assert.rejects(sdk.request('appdata.set', { scope: 'user', key: 'big', value: largest + 'x' }), { code: 'invalid_request' });
+  await assert.rejects(sdk.data.set('user', 'k', '\u00e9'.repeat(32768)), { code: 'invalid_request' }); // two bytes each
+  await assert.rejects(sdk.data.set('user', 'k', undefined), { code: 'invalid_request' });
+  await assert.rejects(sdk.data.set('user', 'k', 1, { ifMatch: 'e', ifNoneMatch: '*' }), { code: 'invalid_request' });
+  await assert.rejects(sdk.data.set('user', 'k', 1, { ifNoneMatch: 'etag' }), { code: 'invalid_request' });
+  await assert.rejects(sdk.data.delete('user', 'k', { ifNoneMatch: '*' }), { code: 'invalid_request' });
+  const many = Array.from({ length: 51 }, (_, i) => `k${i}`);
+  await assert.rejects(sdk.data.getMany('user', []), { code: 'invalid_request' });
+  await assert.rejects(sdk.data.getMany('user', many), { code: 'invalid_request' });
+  await assert.rejects(sdk.request('appdata.getMany', { scope: 'user', keys: many }), { code: 'invalid_request' });
+  await assert.rejects(sdk.data.list('user', { limit: 101 }), { code: 'invalid_request' });
+  await assert.rejects(sdk.data.list('user', { prefix: '/a' }), { code: 'invalid_request' });
+});
+
+test('data: each scope needs its own permission, in the SDK and in the host; usage covers the granted scopes', async (t) => {
+  const { sdk, events } = setupData(t, { bridge: { permissions: ['appdata.user'] } });
+  await sdk.init();
+  await sdk.data.set('user', 'a', 1);
+  await assert.rejects(sdk.data.set('tenant', 'a', 1), { code: 'permission_denied' });
+  await assert.rejects(sdk.request('appdata.set', { scope: 'tenant', key: 'a', value: 1 }), { code: 'permission_denied' });
+  assert.ok(events.some((e) => e.type === 'rejected' && e.detail.method === 'appdata.set'));
+  assert.deepEqual(await sdk.data.usage(), { user: { bytes: 1, keys: 1, maxBytes: 5242880, maxKeys: 2000 } });
+
+  const other = setupData(t, { bridge: { permissions: ['user.read'] } });
+  await other.sdk.init();
+  await assert.rejects(other.sdk.data.usage(), { code: 'permission_denied' });
+  await assert.rejects(other.sdk.request('appdata.usage', {}), { code: 'permission_denied' });
+});
+
+test('data: each person has their own user scope; admin/ keys in the tenant scope need a tenant administrator', async (t) => {
+  let who = 'person-1';
+  let admin = false;
+  const { sdk, store } = setupData(t, { store: { userId: () => who, tenantAdmin: () => admin } });
+  await sdk.init();
+  await sdk.data.set('user', 'draft', 'one');
+  await sdk.data.set('tenant', 'shared', 'all');
+  who = 'person-2';
+  assert.equal(await sdk.data.get('user', 'draft'), null);
+  assert.equal((await sdk.data.get('tenant', 'shared')).value, 'all');
+  await assert.rejects(sdk.data.set('tenant', 'admin/policy', { on: true }), { code: 'permission_denied' });
+  admin = true;
+  await sdk.data.set('tenant', 'admin/policy', { on: true });
+  admin = false;
+  assert.deepEqual((await sdk.data.get('tenant', 'admin/policy')).value, { on: true }); // everyone can read it
+  await assert.rejects(sdk.data.delete('tenant', 'admin/policy'), { code: 'permission_denied' });
+  await sdk.data.set('user', 'admin/mine', 1); // only the tenant scope keeps admin/ keys for administrators
+  store.clear();
+  assert.equal(await sdk.data.get('tenant', 'shared'), null);
+});
+
+test('data: a write with no room is quota_exceeded; limits can only be lowered', async (t) => {
+  const { sdk, store } = setupData(t, { store: { limits: { userKeys: 2, tenantBytes: 10, installationBytes: 20, userBytes: 1e12 } } });
+  await sdk.init();
+  assert.equal(store.limits.userKeys, 2);
+  assert.equal(store.limits.userBytes, 5242880);
+  await sdk.data.set('user', 'a', 1);
+  await sdk.data.set('user', 'b', 2);
+  await assert.rejects(sdk.data.set('user', 'c', 3), { code: 'quota_exceeded' }); // a third key
+  await sdk.data.set('user', 'a', 10); // a key that has a value needs no room for another key
+  await sdk.data.set('tenant', 't', '12345678'); // 10 bytes as JSON
+  await assert.rejects(sdk.data.set('tenant', 't', '123456789'), { code: 'quota_exceeded' });
+  await sdk.data.set('tenant', 't', 'short'); // a smaller value always fits
+  // The installation now holds 2 + 1 + 7 = 10 bytes of its 20.
+  await assert.rejects(sdk.data.set('user', 'b', '1234567890'), { code: 'quota_exceeded' }); // 21 bytes
+  await sdk.data.set('user', 'b', '123456789'); // exactly 20
+  const usage = await sdk.data.usage();
+  assert.deepEqual(usage.tenant, { bytes: 7, keys: 1, maxBytes: 10, maxKeys: 20000 });
+  assert.deepEqual(usage.user, { bytes: 13, keys: 2, maxBytes: 5242880, maxKeys: 2 });
+});
+
+test('host errors: conflict and quota_exceeded reach the app; a code the SDK does not know is host_error', async (t) => {
+  const { toError } = Rante.internals;
+  assert.equal(toError({ code: 'conflict', message: 'm' }).code, 'conflict');
+  assert.equal(toError({ code: 'quota_exceeded', message: 'm' }).code, 'quota_exceeded');
+  const unknown = toError({ code: 'gone_fishing', message: 'A newer host said no.' });
+  assert.deepEqual([unknown.code, unknown.message], ['host_error', 'A newer host said no.']);
+  assert.equal(toError('nope').code, 'host_error');
+  const { sdk } = setup(t, {
+    bridge: {
+      permissions: ['appdata.user'],
+      handlers: { 'appdata.set': () => { const e = new Error('Changed meanwhile.'); e.code = 'conflict'; throw e; } }
+    }
+  });
+  await sdk.init();
+  await assert.rejects(sdk.data.set('user', 'k', 1), { code: 'conflict', message: 'Changed meanwhile.' });
+});
+
+test('APPDATA_LIMITS and etags follow the contract', () => {
+  assert.deepEqual(Object.assign({}, RanteHost.APPDATA_LIMITS), {
+    valueBytes: 65536, keyLength: 200, tenantBytes: 52428800, tenantKeys: 20000, userBytes: 5242880, userKeys: 2000,
+    installationBytes: 262144000, getMany: 50, listPage: 100
+  });
+  assert.ok(Object.isFrozen(RanteHost.APPDATA_LIMITS));
+  const { etagOf } = RanteHost.internals;
+  assert.equal(etagOf(1), 'AAAAAAAAAAE'); // 8 bytes, base64url without padding
+  assert.match(etagOf(2 ** 40 + 7), /^[A-Za-z0-9_-]{11}$/);
+});
+
+test('Rante.graph and Rante.data: not_connected before init, not_in_host outside a browser', async () => {
+  const sdk = Rante.create(new FakeWindow(APP_ORIGIN));
+  await assert.rejects(sdk.graph.get('/me'), { code: 'not_connected' });
+  await assert.rejects(sdk.data.get('user', 'k'), { code: 'not_connected' });
+  await assert.rejects(sdk.data.usage(), { code: 'not_connected' });
+  await assert.rejects(Rante.graph.get('/me'), { code: 'not_in_host' });
+  await assert.rejects(Rante.graph.upload('/drive/items', new Uint8Array(1)), { code: 'not_in_host' });
+  await assert.rejects(Rante.data.list('user'), { code: 'not_in_host' });
+});

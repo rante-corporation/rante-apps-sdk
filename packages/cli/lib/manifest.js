@@ -8,7 +8,11 @@ const { extensionOf } = require('./mime');
 
 const MANIFEST_VERSION = 1;
 
-/** The permission scopes an app can request. The tenant's admin approves them when installing the app. */
+/**
+ * The permission scopes an app can request. The tenant's admin approves them when installing the app. The graph: and
+ * appdata. scopes are data permissions: Rante Graph data, read or written as the person using the app, through the Rante
+ * host (Rante.graph), and the app's own storage in Rante (Rante.data).
+ */
 const SCOPES = Object.freeze({
   'user.read': "Read the signed-in person's ID and display name",
   'user.email': "Read the signed-in person's email address",
@@ -16,8 +20,20 @@ const SCOPES = Object.freeze({
   'auth.token': "Get access tokens for the app's own API, issued by login.rante.com",
   notifications: 'Show notifications in Rante',
   navigation: 'Open Rante pages, and external links in a new tab',
-  'clipboard.write': 'Write to the clipboard'
+  'clipboard.write': 'Write to the clipboard',
+  'graph:me.read': 'Read the full profile of the person using it',
+  'graph:users.read': 'Read the people in your company (names, email addresses, profile fields)',
+  'graph:groups.read': "Read your company's groups and who is in them",
+  'graph:departments.read': "Read your company's departments and who is in them",
+  'graph:legalentities.read': "Read your company's legal entities",
+  'graph:drive.read': "Read files in the person's Rante Drive and in storage accounts they can open",
+  'graph:drive.write': "Add and change files in the person's Rante Drive and in storage accounts they can change",
+  'appdata.user': 'Keep its own data for each person who uses it (up to 5 MB each)',
+  'appdata.tenant': 'Keep its own data, shared by everyone in your company who uses it (up to 50 MB)'
 });
+
+/** Rante Graph permissions are written "graph:<API permission>"; only the ones in SCOPES are open to hosted apps. */
+const GRAPH_PREFIX = 'graph:';
 
 const FIELDS = ['$schema', 'manifestVersion', 'id', 'name', 'version', 'description', 'author', 'icon', 'hosting',
   'entryPoint', 'permissions', 'connect'];
@@ -66,6 +82,11 @@ function textProblem(value, label, max, options) {
   if (hasInvisible(value)) return `${label} contains invisible formatting characters (for example bidirectional overrides).`;
   if (options.trimmed && value !== value.trim()) return `${label} has spaces at the start or end.`;
   return null;
+}
+
+/** Rante's own hosts (rante.com and its subdomains): an app reaches Rante through the host bridge, never with fetch. */
+function isRanteHost(hostname) {
+  return hostname === 'rante.com' || hostname.endsWith('.rante.com');
 }
 
 function isIpLiteral(hostname) {
@@ -117,11 +138,12 @@ function relativeFileProblem(value, label, extensions) {
 /**
  * Validates a parsed manifest.json.
  * @param {unknown} manifest
- * @returns {{code: 'manifest_invalid', field: string, message: string}[]} an empty list when the manifest is valid
+ * @returns {{code: 'manifest_invalid' | 'permission_not_available' | 'connect_host_not_allowed', field: string,
+ *   message: string}[]} an empty list when the manifest is valid
  */
 function validateManifest(manifest) {
   const errors = [];
-  const add = (field, message) => errors.push({ code: 'manifest_invalid', field, message });
+  const add = (field, message, code) => errors.push({ code: code || 'manifest_invalid', field, message });
 
   if (!isPlainObject(manifest)) {
     add('', 'manifest.json must contain a JSON object.');
@@ -211,7 +233,11 @@ function validateManifest(manifest) {
     } else {
       const seen = new Set();
       permissions.forEach((scope, index) => {
-        if (typeof scope !== 'string' || !has(SCOPES, scope)) {
+        if (typeof scope === 'string' && !has(SCOPES, scope) && scope.startsWith(GRAPH_PREFIX)) {
+          // A Rante Graph permission that hosted apps cannot have yet (a write outside Drive, roles, health data, ...).
+          const name = /^[\x21-\x7e]+$/.test(scope) ? scope : JSON.stringify(scope);
+          add(`permissions[${index}]`, `${name} is not available to hosted apps yet.`, 'permission_not_available');
+        } else if (typeof scope !== 'string' || !has(SCOPES, scope)) {
           add(`permissions[${index}]`, `Unknown permission ${JSON.stringify(scope)}. Known: ${Object.keys(SCOPES).join(', ')}.`);
         } else if (seen.has(scope)) {
           add(`permissions[${index}]`, `"${scope}" is listed twice.`);
@@ -242,6 +268,9 @@ function validateManifest(manifest) {
         if (m[2] && m[3].split('.').length < 2) add(field, `${source} is too broad: a wildcard needs at least two labels after "*.".`);
         if (m[4] !== undefined && (Number(m[4]) < 1 || Number(m[4]) > 65535)) add(field, `${source} has an invalid port.`);
         if (m[3] === 'localhost' || m[3].endsWith('.localhost')) add(field, `${source} is a local host name.`);
+        if (isRanteHost(m[3])) {
+          add(field, "Rante's own addresses can't be in connect; call Rante through the host bridge.", 'connect_host_not_allowed');
+        }
         if (seen.has(source)) add(field, `${source} is listed twice.`);
         seen.add(source);
       });

@@ -30,4 +30,6 @@ jobs:
         run: |
           node packages/cli/bin/rante.js pack examples/hello-bundle --out hello-rante.rante
           node packages/cli/bin/rante.js validate hello-rante.rante
+          node packages/cli/bin/rante.js pack examples/notes-bundle --out notes-rante.rante
+          node packages/cli/bin/rante.js validate notes-rante.rante
           node packages/cli/bin/rante.js validate examples/hello-external/manifest.json

@@ -100,6 +100,50 @@ test('permissions must be known scopes, listed once', () => {
   assert.deepEqual(fields(validateManifest(bundleManifest({ permissions: 'user.read' }))), ['permissions']);
 });
 
+test('data permissions: the nine graph: and appdata. scopes are accepted, for bundle and external apps', () => {
+  const data = ['graph:me.read', 'graph:users.read', 'graph:groups.read', 'graph:departments.read', 'graph:legalentities.read',
+    'graph:drive.read', 'graph:drive.write', 'appdata.user', 'appdata.tenant'];
+  for (const scope of data) assert.ok(Object.keys(SCOPES).includes(scope), scope);
+  assert.deepEqual(validateManifest(bundleManifest({ permissions: data })), []);
+  assert.deepEqual(validateManifest(externalManifest({ permissions: data })), []);
+  const twice = validateManifest(bundleManifest({ permissions: ['graph:drive.read', 'graph:drive.read'] }));
+  assert.deepEqual(twice.map((e) => [e.code, e.field]), [['manifest_invalid', 'permissions[1]']]);
+});
+
+test('other graph: permissions are not available to hosted apps yet', () => {
+  for (const scope of ['graph:me.write', 'graph:users.write', 'graph:groups.write', 'graph:roles.read', 'graph:companies.read',
+    'graph:formsync.read', 'graph:fatca.read', 'graph:context', 'graph:', 'graph:drive.admin']) {
+    assert.deepEqual(validateManifest(bundleManifest({ permissions: ['user.read', scope] })), [
+      { code: 'permission_not_available', field: 'permissions[1]', message: `${scope} is not available to hosted apps yet.` }
+    ], scope);
+  }
+  // A name that is not printable ASCII is quoted, so the message never carries control characters.
+  const odd = validateManifest(externalManifest({ permissions: ['graph:x' + String.fromCharCode(0x1b)] }));
+  assert.deepEqual(odd.map((e) => e.code), ['permission_not_available']);
+  assert.equal(odd[0].message, '"graph:x\\u001b" is not available to hosted apps yet.');
+  // Only the lower-case graph: prefix names a Rante Graph permission; other unknown names stay manifest_invalid.
+  for (const scope of ['Graph:me.read', 'appdata.admin', 'appdata', 'graph.me.read']) {
+    assert.deepEqual(validateManifest(bundleManifest({ permissions: [scope] })).map((e) => e.code), ['manifest_invalid'], scope);
+  }
+});
+
+test('connect refuses Rante\'s own addresses, as it refuses local host names', () => {
+  const message = "Rante's own addresses can't be in connect; call Rante through the host bridge.";
+  for (const c of ['https://rante.com', 'https://api.rante.com', 'https://graph.rante.com', 'https://acct.drive.rante.com',
+    'https://x.blob.rante.com', 'wss://live.rante.com:8443', 'wss://live.eu.rante.com:8443', 'https://xn--bcher-kva.rante.com',
+    'https://*.rante.com', 'https://*.gallerycdn.rante.com']) {
+    assert.deepEqual(validateManifest(bundleManifest({ connect: ['https://api.contoso.example', c] })), [
+      { code: 'connect_host_not_allowed', field: 'connect[1]', message }
+    ], c);
+  }
+  for (const c of ['https://notrante.com', 'https://rante.com.contoso.example', 'https://myrante.com', 'https://rante.co']) {
+    assert.deepEqual(validateManifest(bundleManifest({ connect: [c] })), [], c);
+  }
+  // Upper case is not an origin at all: one error, not two.
+  assert.deepEqual(validateManifest(bundleManifest({ connect: ['https://API.RANTE.COM'] })).map((e) => [e.code, e.field]),
+    [['manifest_invalid', 'connect[0]']]);
+});
+
 test('connect lists origins for bundle apps only', () => {
   const bad = ['https://api.example.com/path', 'http://api.example.com', 'https://API.example.com', 'https://*.com',
     'https://localhost', 'https://api.example.com:0', 'https://api.example.com:70000', 'ftp://x.example.com', '*'];

@@ -1,5 +1,41 @@
 # Changelog
 
+## @rante/sdk 0.3.0 and @rante/cli 0.2.0 (unreleased)
+
+Data permissions: an app can read the tenant's data through Rante Graph and keep its own data at Rante, as the person
+using it, with permissions the tenant's admin approves. See [docs/protocol.md](docs/protocol.md#rante-graph) and
+[docs/manifest.md](docs/manifest.md#data-permissions).
+
+### @rante/sdk
+
+- `Rante.graph.get`, `post`, `patch`, `put`, `delete`, `download` and `upload` over the new `graph.request` method. A
+  path is relative to the person's tenant (`/me`, `/users`, `/groups`, `/departments`, `/legalEntities`, `/drive`,
+  `/storage-accounts`); Rante Graph's answer comes back as `{ status, ok, body, file }` whatever its status.
+- `Rante.data.get`, `getMany`, `set`, `delete`, `list` and `usage` over the new `appdata.*` methods, in the `user` or
+  the `tenant` scope, with etags (`ifMatch`, `ifNoneMatch: '*'`). Bundle apps have no browser storage; this replaces it.
+- Nine permissions: `graph:me.read`, `graph:users.read`, `graph:groups.read`, `graph:departments.read`,
+  `graph:legalentities.read`, `graph:drive.read`, `graph:drive.write`, `appdata.user` and `appdata.tenant`.
+- Two error codes, `conflict` and `quota_exceeded`. A code the SDK does not know now reaches the app as `host_error`.
+- `request()` takes `transfer`, to move an `ArrayBuffer` to the host instead of copying it.
+- `@rante/sdk/host`: the bridge checks `graph.request` (method, path, route and permission, body and file rules) and
+  `appdata.*` (scope, permission, keys, values and preconditions) before a handler runs. Without a `graph.request`
+  handler it answers `not_supported`, because it has no Rante backend. `createMemoryAppData()` gives `appdata.*`
+  handlers that keep data in memory with the limits of Rante's own store, for developing an app outside Rante.
+  `GRAPH_ROUTES` and `APPDATA_LIMITS` are exported.
+- TypeScript definitions for all of it.
+
+### @rante/cli
+
+- `rante validate` and `pack` accept the nine data permissions. Any other `graph:` permission is refused with
+  `permission_not_available` ("... is not available to hosted apps yet.").
+- `connect` refuses `rante.com` and its subdomains with `connect_host_not_allowed`: an app calls Rante through the host
+  bridge. The JSON Schema says the same.
+
+### Examples
+
+- `examples/notes-bundle`: a small notes app that keeps each person's notes with `Rante.data` and greets them with
+  `Rante.graph.get('/me')`.
+
 ## @rante/sdk 0.2.0 (unreleased)
 
 The Bundle profile of protocol version 1. A bundle app's document runs in an opaque origin (the gallery's

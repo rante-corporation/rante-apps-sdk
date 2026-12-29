@@ -1,0 +1,13 @@
+{
+  "$schema": "https://raw.githubusercontent.com/rante-corporation/rante-apps-sdk/main/schema/manifest.schema.json",
+  "manifestVersion": 1,
+  "id": "8d2f6a1c-4b3e-4f7a-9c1d-2e5b7a9c0f13",
+  "name": "Notes",
+  "version": "1.0.0",
+  "description": "A small bundle app: keeps each person's notes in the app's own storage at Rante and greets them by name.",
+  "author": { "name": "Rante Corporation", "url": "https://github.com/rante-corporation/rante-apps-sdk" },
+  "hosting": "bundle",
+  "entryPoint": "index.html",
+  "icon": "icon.svg",
+  "permissions": ["graph:me.read", "appdata.user"]
+}

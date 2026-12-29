@@ -11,9 +11,11 @@ const { packFolder, parseManifestBytes } = require('../packages/cli/lib/package'
 const root = path.join(__dirname, '..');
 const read = (p) => fs.readFileSync(path.join(root, p));
 
-test('the bundle example ships the current SDK, byte for byte', () => {
-  assert.equal(Buffer.compare(read('examples/hello-bundle/rante-sdk.js'), read('packages/sdk/rante-sdk.js')), 0,
-    'copy packages/sdk/rante-sdk.js to examples/hello-bundle/rante-sdk.js');
+test('the bundle examples ship the current SDK, byte for byte', () => {
+  for (const example of ['hello-bundle', 'notes-bundle']) {
+    assert.equal(Buffer.compare(read(`examples/${example}/rante-sdk.js`), read('packages/sdk/rante-sdk.js')), 0,
+      `copy packages/sdk/rante-sdk.js to examples/${example}/rante-sdk.js`);
+  }
 });
 
 test('package versions agree with the file headers', () => {
@@ -39,9 +41,11 @@ test('every permission is documented', () => {
 });
 
 test('the examples are valid', () => {
-  const packed = packFolder(path.join(root, 'examples', 'hello-bundle'));
-  assert.deepEqual(packed.errors, []);
-  assert.equal(packed.ok, true);
+  for (const example of ['hello-bundle', 'notes-bundle']) {
+    const packed = packFolder(path.join(root, 'examples', example));
+    assert.deepEqual(packed.errors, [], example);
+    assert.equal(packed.ok, true, example);
+  }
   const external = parseManifestBytes(read('examples/hello-external/manifest.json'));
   assert.deepEqual(external.errors, []);
 });

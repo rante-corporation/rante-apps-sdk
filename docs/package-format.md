@@ -23,7 +23,10 @@ When you upload a package in the Rante Portal (Developers > Apps > Hosting), Ran
 1. **Checks the ZIP signature and size.** The file must start with the bytes `50 4B 03 04` (the `.rante` extension
    alone proves nothing) and be at most 50 MiB.
 2. **Reads and checks `manifest.json` in memory, before anything is stored**: every [manifest rule](manifest.md),
-   the entry point and icon present in the archive, and only [allowed file types](#file-types).
+   the entry point and icon present in the archive, and only [allowed file types](#file-types). A manifest that is
+   not strict JSON is `manifest_invalid_json`; a broken rule is `manifest_invalid`, `permission_not_available` (a
+   `graph:` permission hosted apps cannot have yet) or `connect_host_not_allowed` (a `connect` origin on `rante.com`),
+   with the field ([manifest.md](manifest.md#errors)).
 3. **Checks every path before extracting** (no "zip slip"): relative, inside the package, no duplicates, no links,
    no zip bombs. See [Paths](#paths) and [Archive rules](#archive-rules).
 4. **Extracts the files** into the Rante Storage account you chose, under `apps/{id}/{version}/`, and records each
