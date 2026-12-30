@@ -16,7 +16,9 @@ connect to.
 with the server SDK for its language: [Node.js](https://github.com/rante-corporation/rante-apps-sdk-node),
 [Python](https://github.com/rante-corporation/rante-apps-sdk-python), [.NET](https://github.com/rante-corporation/rante-apps-sdk-dotnet),
 [Java](https://github.com/rante-corporation/rante-apps-sdk-java), [Go](https://github.com/rante-corporation/rante-apps-sdk-go) or
-[PHP](https://github.com/rante-corporation/rante-apps-sdk-php).
+[PHP](https://github.com/rante-corporation/rante-apps-sdk-php). The same SDKs verify the signed lifecycle events Rante
+can send your server when a tenant installs, approves, turns off or removes your app, or when someone who could use it
+leaves the tenant (see [docs/events.md](docs/events.md)).
 
 ## Two ways to host an app
 
@@ -71,10 +73,14 @@ await Rante.data.set('user', 'settings', { compact: true }); // permission "appd
 - [Security model](docs/security.md): per-app origins, the sandbox, the Content-Security-Policy, what an app can
   and cannot reach.
 - [App access tokens](docs/tokens.md): the token `Rante.getAccessToken()` returns, and how your API checks it.
-- [JSON Schema for manifest.json](schema/manifest.schema.json).
+- [Lifecycle events](docs/events.md): the signed events Rante sends your app's server, every event type, how to
+  register an endpoint, verify an event and answer it.
+- [JSON Schema for manifest.json](schema/manifest.schema.json) and
+  [for lifecycle events](schema/events.schema.json).
 - Examples: [hello-bundle](examples/hello-bundle) (a complete static app),
-  [notes-bundle](examples/notes-bundle) (notes kept with `Rante.data`, a greeting from `Rante.graph`) and
-  [hello-external](examples/hello-external).
+  [notes-bundle](examples/notes-bundle) (notes kept with `Rante.data`, a greeting from `Rante.graph`),
+  [hello-external](examples/hello-external) and [events-receiver](examples/events-receiver) (a lifecycle events
+  receiver, with links to each server SDK's).
 
 ## Developing this repository
 

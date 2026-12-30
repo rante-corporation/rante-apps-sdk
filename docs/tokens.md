@@ -41,13 +41,15 @@ A token is accepted only when all of these hold:
 1. It is a JWS in compact form whose `alg` is RS256 (or another algorithm you allowed: RS256 and ES256 only; never
    `none` or HMAC), and its `kid` names a key in the JWKS. An unknown `kid` makes the SDK fetch the keys again,
    at most once per cooldown period, so key rotation needs no restart.
-2. The signature verifies with that key.
-3. `aud` is your client ID (or contains it, when it is an array). GUIDs are compared without regard to case.
-4. `tid` is a GUID and `iss` is exactly `{authority}/{tid}/v2.0`, where the authority is `https://login.rante.com`.
-5. `exp` is present and in the future, `nbf` and `iat` (when present) are not in the future, each with 60 seconds of
+2. Its `typ` is not `secevent+jwt` (compared without regard to case, with or without an `application/` prefix). That
+   is a [lifecycle event](events.md), never an access token: check those with the event verifier instead.
+3. The signature verifies with that key.
+4. `aud` is your client ID (or contains it, when it is an array). GUIDs are compared without regard to case.
+5. `tid` is a GUID and `iss` is exactly `{authority}/{tid}/v2.0`, where the authority is `https://login.rante.com`.
+6. `exp` is present and in the future, `nbf` and `iat` (when present) are not in the future, each with 60 seconds of
    clock skew by default.
-6. `oid` is a GUID, and `idtyp`, when present, is `user`.
-7. Optional: `tid` is one of the tenants you allow, and `scp` contains every scope you require.
+7. `oid` is a GUID, and `idtyp`, when present, is `user`.
+8. Optional: `tid` is one of the tenants you allow, and `scp` contains every scope you require.
 
 ## Errors
 
@@ -56,7 +58,7 @@ The same codes in every language:
 | Code | HTTP | Meaning |
 |---|---|---|
 | `missing_token` | 401 | no token was sent |
-| `invalid_token` | 401 | the token is malformed, signed wrongly, for another app or issuer, or missing a claim |
+| `invalid_token` | 401 | the token is malformed, signed wrongly, for another app or issuer, missing a claim, or a lifecycle event |
 | `token_expired` | 401 | `exp` has passed |
 | `tenant_not_allowed` | 403 | the token is valid but its tenant is not in your list |
 | `insufficient_scope` | 403 | the token lacks a scope you require |

@@ -142,6 +142,21 @@ ID as `aud`. Validate them on your server before trusting anything in them: the 
 `jwks_uri` of `https://login.rante.com/common/v2.0/.well-known/openid-configuration`, then `iss`, `aud`, `exp`, and
 `tid` for the tenant.
 
+## Lifecycle events
+
+When the publisher registers an endpoint, Rante sends the app's server signed [lifecycle events](events.md): the app
+was installed, approved, turned off or on, removed; who can use it changed; its data at Rante was closed or deleted;
+someone who could use it left the tenant.
+
+- Events carry only IDs, codes, counts and times (and, in approval events, the permissions and origins of the app's
+  own manifest): never names, email addresses, app data values or tokens. A removed person's ID goes only to the
+  apps that person could use. The tenant's admin is told this where they install and approve the app.
+- They are signed with ES256 by a key used for nothing else, with its own issuer, JWKS and `typ` (`secevent+jwt`).
+  An access token verifier refuses an event, and the event verifier refuses an access token.
+- Rante sends them only to a verified `https://` address on port 443 with a public host name, checks the address it
+  connects to on every attempt, and follows no redirects.
+- Events are not access control: the token checks above decide what a person can do.
+
 ## The handshake
 
 The SDK sends its hello only to `https://portal.rante.com` and never to `"*"`, accepts the answer only from its

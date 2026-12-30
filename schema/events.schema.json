@@ -1,0 +1,292 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://raw.githubusercontent.com/rante-corporation/rante-apps-sdk/main/schema/events.schema.json",
+  "title": "Rante app lifecycle event",
+  "description": "The decoded payload of a Rante lifecycle event token, a Security Event Token (RFC 8417) signed with ES256. Verify the token before trusting it (see docs/events.md); this schema describes only its shape. Rante may add members to an event's data and new event types: ignore what you do not know.",
+  "type": "object",
+  "required": ["iss", "aud", "iat", "jti", "toe", "tid", "seq", "events"],
+  "properties": {
+    "iss": { "const": "https://api.rante.com/app-events", "description": "The issuer, exactly." },
+    "aud": {
+      "description": "Your app's Application (client) ID. Rante sends a string; verifiers also accept an array that contains it.",
+      "anyOf": [
+        { "$ref": "#/$defs/guid" },
+        { "type": "array", "minItems": 1, "items": { "type": "string" } }
+      ]
+    },
+    "iat": { "type": "integer", "minimum": 0, "description": "When this attempt was signed, in seconds since 1970. Every attempt is signed again." },
+    "jti": { "$ref": "#/$defs/guid", "description": "The event's ID. It is the same on every attempt and after a Resend." },
+    "toe": { "type": "integer", "minimum": 0, "description": "When the change happened, in seconds since 1970." },
+    "tid": { "$ref": "#/$defs/guid", "description": "The customer's tenant ID. For app.events.verify and app.events.test, the publisher's own tenant ID." },
+    "seq": { "type": "integer", "minimum": 0, "description": "The sequence number: a larger one was queued later; the numbers are not consecutive. 0 for app.events.verify and app.events.test." },
+    "events": {
+      "type": "object",
+      "description": "Exactly one member: \"urn:rante:app-events:<name>\" and the event's data.",
+      "minProperties": 1,
+      "maxProperties": 1,
+      "propertyNames": { "pattern": "^urn:rante:app-events:." },
+      "properties": {
+        "urn:rante:app-events:app.installed": { "$ref": "#/$defs/app.installed" },
+        "urn:rante:app-events:app.consent.updated": { "$ref": "#/$defs/app.consent.updated" },
+        "urn:rante:app-events:app.approval.granted": { "$ref": "#/$defs/app.approval.granted" },
+        "urn:rante:app-events:app.approval.extended": { "$ref": "#/$defs/app.approval.extended" },
+        "urn:rante:app-events:app.turned_off": { "$ref": "#/$defs/app.turned_off" },
+        "urn:rante:app-events:app.turned_on": { "$ref": "#/$defs/app.turned_on" },
+        "urn:rante:app-events:app.access.added": { "$ref": "#/$defs/app.access.added" },
+        "urn:rante:app-events:app.access.removed": { "$ref": "#/$defs/app.access.removed" },
+        "urn:rante:app-events:app.access.policy_changed": { "$ref": "#/$defs/app.access.policy_changed" },
+        "urn:rante:app-events:tenant.user.removed": { "$ref": "#/$defs/tenant.user.removed" },
+        "urn:rante:app-events:app.uninstalled": { "$ref": "#/$defs/app.uninstalled" },
+        "urn:rante:app-events:app.data.closed": { "$ref": "#/$defs/app.data.closed" },
+        "urn:rante:app-events:app.data.reopened": { "$ref": "#/$defs/app.data.reopened" },
+        "urn:rante:app-events:app.data.purge_scheduled": { "$ref": "#/$defs/app.data.purge_scheduled" },
+        "urn:rante:app-events:app.data.purged": { "$ref": "#/$defs/app.data.purged" },
+        "urn:rante:app-events:app.events.verify": { "$ref": "#/$defs/app.events.verify" },
+        "urn:rante:app-events:app.events.test": { "$ref": "#/$defs/app.events.test" }
+      },
+      "additionalProperties": { "type": "object", "description": "A type this schema does not know yet." }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "required": ["events"],
+        "properties": {
+          "events": {
+            "anyOf": [
+              { "required": ["urn:rante:app-events:app.events.verify"] },
+              { "required": ["urn:rante:app-events:app.events.test"] }
+            ]
+          }
+        }
+      },
+      "then": { "properties": { "seq": { "const": 0 } } }
+    }
+  ],
+  "$defs": {
+    "guid": {
+      "type": "string",
+      "description": "A GUID. Rante sends lower case.",
+      "pattern": "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+    },
+    "time": {
+      "type": "string",
+      "format": "date-time",
+      "description": "RFC 3339 in UTC, ending in Z, for example 2027-01-29T13:34:15Z. It may carry fractions of a second.",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}(\\.\\d+)?Z$"
+    },
+    "count": { "type": "integer", "minimum": 0 },
+    "revision": { "type": "integer", "minimum": 0, "description": "A revision of the app registration's permission list." },
+    "names": { "type": "array", "uniqueItems": true, "items": { "type": "string" } },
+    "installation": {
+      "type": "object",
+      "required": ["installationId", "appId"],
+      "properties": {
+        "installationId": { "$ref": "#/$defs/guid", "description": "The ID of this installation of the app (one per tenant that installed it)." },
+        "appId": { "$ref": "#/$defs/guid", "description": "The app's Application (client) ID." }
+      }
+    },
+    "consentPermission": {
+      "type": "object",
+      "description": "A permission of the app registration that the tenant's admin consented to.",
+      "required": ["kind", "value"],
+      "properties": {
+        "kind": { "type": "string" },
+        "value": { "type": "string" }
+      }
+    },
+    "approvalSets": {
+      "type": "object",
+      "description": "What a tenant approved for the app to run with. Each list is in ordinal order.",
+      "required": ["permissions", "connect", "hostingKinds", "entryOrigins"],
+      "properties": {
+        "permissions": { "$ref": "#/$defs/names", "description": "Manifest permissions, such as user.read." },
+        "connect": { "$ref": "#/$defs/names", "description": "Origins of the manifest's connect list." },
+        "hostingKinds": { "$ref": "#/$defs/names", "description": "How the app is hosted: bundle, external." },
+        "entryOrigins": { "$ref": "#/$defs/names", "description": "Origins of an external app's entry point." }
+      }
+    },
+    "principal": {
+      "type": "object",
+      "required": ["type", "id"],
+      "properties": {
+        "type": { "type": "string", "examples": ["user", "group", "unit"], "description": "user, group or unit (an org unit). Ignore a value you do not know." },
+        "id": { "$ref": "#/$defs/guid", "description": "Its Rante object ID; for a user, the oid claim of their access tokens." }
+      }
+    },
+    "app.installed": {
+      "description": "A tenant's admin installed the app.",
+      "$ref": "#/$defs/installation",
+      "required": ["consent", "assignmentRequired", "appData"],
+      "properties": {
+        "consent": {
+          "type": "object",
+          "required": ["permissions", "revision"],
+          "properties": {
+            "permissions": { "type": "array", "items": { "$ref": "#/$defs/consentPermission" } },
+            "revision": { "$ref": "#/$defs/revision" }
+          }
+        },
+        "assignmentRequired": { "type": "boolean", "description": "true: only the people, groups and org units the admin chooses can use the app." },
+        "appData": { "enum": ["new", "restored"], "description": "restored: the app was installed again before its earlier data at Rante was deleted, and that data is back." }
+      }
+    },
+    "app.consent.updated": {
+      "description": "An admin consented to a new revision of the app registration's permissions.",
+      "$ref": "#/$defs/installation",
+      "required": ["consent"],
+      "properties": {
+        "consent": {
+          "type": "object",
+          "required": ["permissions", "revision", "previousRevision"],
+          "properties": {
+            "permissions": { "type": "array", "items": { "$ref": "#/$defs/consentPermission" } },
+            "revision": { "$ref": "#/$defs/revision" },
+            "previousRevision": { "$ref": "#/$defs/revision" }
+          }
+        }
+      }
+    },
+    "app.approval.granted": {
+      "description": "An admin approved what the app runs with, for the first time.",
+      "$ref": "#/$defs/installation",
+      "required": ["approved"],
+      "properties": {
+        "approved": { "$ref": "#/$defs/approvalSets", "description": "Everything approved after this change." }
+      }
+    },
+    "app.approval.extended": {
+      "description": "An admin approved what a newer version adds.",
+      "$ref": "#/$defs/installation",
+      "required": ["approved", "added"],
+      "properties": {
+        "approved": { "$ref": "#/$defs/approvalSets", "description": "Everything approved after this change." },
+        "added": {
+          "type": "object",
+          "description": "What this approval added.",
+          "required": ["permissions", "connect"],
+          "properties": {
+            "permissions": { "$ref": "#/$defs/names" },
+            "connect": { "$ref": "#/$defs/names" },
+            "hostingKinds": { "$ref": "#/$defs/names" },
+            "entryOrigins": { "$ref": "#/$defs/names" }
+          }
+        }
+      }
+    },
+    "app.turned_off": {
+      "description": "An admin turned the app off for the tenant.",
+      "$ref": "#/$defs/installation"
+    },
+    "app.turned_on": {
+      "description": "An admin turned the app on again.",
+      "$ref": "#/$defs/installation"
+    },
+    "app.access.added": {
+      "description": "A person, group or org unit was chosen to use the app.",
+      "$ref": "#/$defs/installation",
+      "required": ["principal", "reason"],
+      "properties": {
+        "principal": { "$ref": "#/$defs/principal" },
+        "reason": { "type": "string", "examples": ["assigned"] }
+      }
+    },
+    "app.access.removed": {
+      "description": "A person, group or org unit was taken off the ones who can use the app.",
+      "$ref": "#/$defs/installation",
+      "required": ["principal", "reason"],
+      "properties": {
+        "principal": { "$ref": "#/$defs/principal" },
+        "reason": { "type": "string", "examples": ["unassigned"] }
+      }
+    },
+    "app.access.policy_changed": {
+      "description": "An admin changed whether the app is open to everyone in the tenant.",
+      "$ref": "#/$defs/installation",
+      "required": ["assignmentRequired"],
+      "properties": {
+        "assignmentRequired": { "type": "boolean", "description": "true: only the chosen people, groups and org units can use the app. false: everyone in the tenant can." }
+      }
+    },
+    "tenant.user.removed": {
+      "description": "A person who could use the app left the tenant.",
+      "$ref": "#/$defs/installation",
+      "required": ["userId", "guest"],
+      "properties": {
+        "userId": { "$ref": "#/$defs/guid", "description": "The person's Rante object ID: the oid claim of their access tokens." },
+        "guest": { "type": "boolean", "description": "true for a guest from another company." }
+      }
+    },
+    "app.uninstalled": {
+      "description": "An admin removed the app.",
+      "$ref": "#/$defs/installation",
+      "required": ["appData"],
+      "properties": {
+        "appData": {
+          "description": "When Rante deletes the app's data at Rante, or null when it holds none for the installation.",
+          "oneOf": [
+            { "type": "null" },
+            {
+              "type": "object",
+              "required": ["purgeAfter"],
+              "properties": { "purgeAfter": { "$ref": "#/$defs/time" } }
+            }
+          ]
+        }
+      }
+    },
+    "app.data.closed": {
+      "description": "The app's storage at Rante for the installation was closed.",
+      "$ref": "#/$defs/installation",
+      "required": ["purgeAfter", "bytes", "keys"],
+      "properties": {
+        "purgeAfter": { "$ref": "#/$defs/time", "description": "When Rante deletes it, unless the app is installed again before." },
+        "bytes": { "$ref": "#/$defs/count" },
+        "keys": { "$ref": "#/$defs/count" }
+      }
+    },
+    "app.data.reopened": {
+      "description": "The app was installed again in time, and its storage at Rante is back.",
+      "$ref": "#/$defs/installation",
+      "required": ["bytes", "keys"],
+      "properties": {
+        "bytes": { "$ref": "#/$defs/count" },
+        "keys": { "$ref": "#/$defs/count" }
+      }
+    },
+    "app.data.purge_scheduled": {
+      "description": "An admin chose to delete the app's data at Rante now.",
+      "$ref": "#/$defs/installation",
+      "required": ["purgeAfter"],
+      "properties": {
+        "purgeAfter": { "$ref": "#/$defs/time", "description": "The new time from which Rante deletes the data." }
+      }
+    },
+    "app.data.purged": {
+      "description": "The last of the app's data at Rante for the installation was deleted.",
+      "$ref": "#/$defs/installation",
+      "required": ["purgedAt", "rows", "bytes"],
+      "properties": {
+        "purgedAt": { "$ref": "#/$defs/time" },
+        "rows": { "$ref": "#/$defs/count", "description": "Stored items deleted, over every pass." },
+        "bytes": { "$ref": "#/$defs/count" }
+      }
+    },
+    "app.events.verify": {
+      "description": "The verify challenge. Answer 2xx with {\"challenge\": \"<the same value>\"} within 10 seconds.",
+      "type": "object",
+      "required": ["challenge"],
+      "properties": {
+        "challenge": { "type": "string", "pattern": "^[A-Za-z0-9_-]{43}$", "description": "32 random bytes in base64url." }
+      }
+    },
+    "app.events.test": {
+      "description": "A test event sent from the Portal.",
+      "type": "object",
+      "required": ["message"],
+      "properties": {
+        "message": { "type": "string", "examples": ["This is a test event from Rante."] }
+      }
+    }
+  }
+}
