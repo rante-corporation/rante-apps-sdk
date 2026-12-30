@@ -1,4 +1,4 @@
-// Type definitions for the host bridge of @rante/sdk 0.3.0 (rante-host.js, import '@rante/sdk/host').
+// Type definitions for the host bridge of @rante/sdk 0.4.0 (rante-host.js, import '@rante/sdk/host').
 
 export interface RanteHostHandlerContext {
   app: { id?: string; version?: string };
@@ -54,6 +54,28 @@ export interface RanteHostDataUsageScope {
   maxKeys: number;
 }
 
+/** One frame of an error report: a file of the app's own origin, without the query or the hash. */
+export interface RanteHostErrorFrame {
+  /** 1 to 256 of A-Z a-z 0-9 . _ ~ / -: relative to the version folder for a bundle app, a path for an external app. */
+  path: string;
+  /** 0 to 10000000 */
+  line: number;
+  /** 0 to 10000000 */
+  column: number;
+}
+
+/** errors.report, as the bridge checked it: a name or a code (or both), and never a message or other text. */
+export interface RanteHostErrorReport {
+  /** 1 to 64 of A-Z a-z 0-9 _ $ ., starting with a letter, '_' or '$'; such as 'TypeError'. */
+  name?: string;
+  /** The app's own code: 1 to 64 of a-z 0-9 _ . - */
+  code?: string;
+  /** false for an error nothing caught (the SDK reports those by itself). */
+  handled: boolean;
+  /** At most 5, the top of the stack first. */
+  frames?: RanteHostErrorFrame[];
+}
+
 export interface RanteHostHandlers {
   /** Return the full context; the bridge removes what the granted permissions do not allow. */
   'context.get'?(params: Record<string, never>, ctx: RanteHostHandlerContext): unknown | Promise<unknown>;
@@ -76,6 +98,11 @@ export interface RanteHostHandlers {
   /** The bridge passes on only the scopes the tenant granted. */
   'appdata.usage'?(params: Record<string, never>, ctx: RanteHostHandlerContext):
     MaybePromise<{ tenant?: RanteHostDataUsageScope; user?: RanteHostDataUsageScope }>;
+  /**
+   * Receives each error report the bridge accepted. The bridge advertises errors.report with or without this handler,
+   * and answers { ok: true } whatever it returns or throws.
+   */
+  'errors.report'?(report: RanteHostErrorReport, ctx: RanteHostHandlerContext): unknown;
 }
 
 /** The limits of Rante's app storage. Sizes are UTF-8 bytes of the value as JSON. */

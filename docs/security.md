@@ -142,6 +142,29 @@ ID as `aud`. Validate them on your server before trusting anything in them: the 
 `jwks_uri` of `https://login.rante.com/common/v2.0/.well-known/openid-configuration`, then `iss`, `aud`, `exp`, and
 `tid` for the tenant.
 
+## Error reports
+
+An app reports its errors with `Rante.reportError()`, and after `Rante.init()` the SDK reports uncaught errors and
+unhandled promise rejections by itself (see [protocol.md](protocol.md#error-reports)). A report holds only:
+
+- the error's name, such as `TypeError`: at most 64 of `A-Z a-z 0-9 _ $ .`;
+- the app's own code for it, when it gives one: at most 64 of `a-z 0-9 _ . -`;
+- whether the app handled it;
+- up to 5 frames of its stack, each a file on the app's own origin as `path`, `line` and `column`, without the query
+  or the hash.
+
+**Never the message**, the rest of the stack, or anything else the error holds: the SDK does not read them, and the
+host refuses a report with any other field or shape. Frames in files of other origins (a CDN, a browser extension)
+are left out.
+
+A report goes from the frame to the app's publisher, so it carries no free text, and the host caps it: at most 20
+reports a minute from a frame, and the same report at most once a minute, with a count. The publisher sees counts
+only: how often each kind of error happened, in how many tenants and in which versions of the app, never who it
+happened to.
+
+To turn off the automatic reports, call `Rante.init({ reportErrors: false })`; then only the errors the app passes to
+`Rante.reportError()` are reported.
+
 ## The handshake
 
 The SDK sends its hello only to `https://portal.rante.com` and never to `"*"`, accepts the answer only from its

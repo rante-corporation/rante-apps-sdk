@@ -5,10 +5,10 @@ frame, for the tenants that install them from the Rante marketplace.
 
 | Package | What it is |
 |---|---|
-| [`@rante/sdk`](packages/sdk) | The JavaScript SDK your app uses to talk to Rante: the signed-in person, the tenant, access tokens for your API, Rante Graph data, the app's own storage, notifications, theme. `postMessage` under the hood. |
+| [`@rante/sdk`](packages/sdk) | The JavaScript SDK your app uses to talk to Rante: the signed-in person, the tenant, access tokens for your API, Rante Graph data, the app's own storage, notifications, theme, error reports. `postMessage` under the hood. |
 | [`@rante/cli`](packages/cli) | The `rante` command: create `manifest.json`, check your app, and pack a static app into a `.rante` package. |
 
-Both are plain JavaScript with no dependencies. Status: **@rante/sdk 0.3.0 and @rante/cli 0.2.0, not yet on npm.**
+Both are plain JavaScript with no dependencies. Status: **@rante/sdk 0.4.0 and @rante/cli 0.2.0, not yet on npm.**
 Rante's hosting of apps is being built to the design in [docs/](docs); until it is live the SDK has no host to
 connect to.
 

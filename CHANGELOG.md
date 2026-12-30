@@ -1,5 +1,24 @@
 # Changelog
 
+## @rante/sdk 0.4.0 (unreleased)
+
+Error reports: an app tells Rante about its errors, and its publisher sees how often each one happens (counts only,
+never who). A report carries the error's name, the app's own code and up to 5 file:line frames of the app's own
+files, never the message. See [docs/protocol.md](docs/protocol.md#error-reports) and
+[docs/security.md](docs/security.md#error-reports).
+
+- `Rante.reportError(error, { code?, handled? })` over the new `errors.report` method (no permission). It takes the
+  longest valid start of `error.name` (`Error` when there is none), sends `code` only when it is 1 to 64 of
+  `a-z 0-9 _ . -`, and reads the frames of `error.stack` as Chrome, Edge, Firefox and Safari write it: only files on
+  the page's own origin, without the `/{version}/` folder, the query or the hash. It sends nothing to a host that does
+  not list `errors.report` in `capabilities`, sends at most 20 reports a minute, and never rejects.
+- `Rante.init()` reports uncaught errors (`error`) and unhandled promise rejections (`unhandledrejection`) with
+  `handled: false`. `init({ reportErrors: false })` turns that off.
+- `@rante/sdk/host`: the bridge always advertises `errors.report`, refuses a report with any field or shape other than
+  `name`, `code`, `handled` and `frames` (`invalid_request`), passes it to an `errors.report` handler when it has
+  one, and answers `{ ok: true }`.
+- TypeScript definitions for both.
+
 ## @rante/sdk 0.3.0 and @rante/cli 0.2.0 (unreleased)
 
 Data permissions: an app can read the tenant's data through Rante Graph and keep its own data at Rante, as the person

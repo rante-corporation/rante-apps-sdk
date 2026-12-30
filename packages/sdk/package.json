@@ -1,6 +1,6 @@
 {
   "name": "@rante/sdk",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "JavaScript SDK for Rante apps: talk to the Rante host from your app's sandboxed iframe (user, tenant, access tokens, notifications, Rante Graph, app storage) over postMessage.",
   "license": "MIT",
   "author": "Rante Corporation",
