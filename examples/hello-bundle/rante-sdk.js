@@ -1,4 +1,4 @@
-/*! Rante Apps SDK 0.3.0 - https://github.com/rante-corporation/rante-apps-sdk - MIT License
+/*! Rante Apps SDK 0.4.0 - https://github.com/rante-corporation/rante-apps-sdk - MIT License
  * Talks to the Rante host page from inside an app's iframe, over postMessage and a private MessageChannel.
  * Plain ES2019, no dependencies, no build step. Protocol: docs/protocol.md.
  * A bundle app's page is opened with ?rante_frame=<token>; the SDK reads it when this file runs and sends it in its
@@ -11,6 +11,7 @@
  *   const me = await Rante.graph.get('/me');       // needs "graph:me.read": { status, ok, body }
  *   await Rante.data.set('user', 'settings', { compact: true }); // needs "appdata.user"
  *   Rante.on('theme.changed', (e) => applyTheme(e.theme));
+ *   Rante.reportError(err, { code: 'save-failed' }); // its name, your code and file:line frames; never the message
  */
 (function (root, factory) {
   'use strict';
@@ -31,7 +32,7 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  var VERSION = '0.3.0';
+  var VERSION = '0.4.0';
   var PROTOCOL_VERSION = 1;
   var DEFAULT_HOST_ORIGINS = ['https://portal.rante.com'];
   var FRAME_PARAM = 'rante_frame';
@@ -75,6 +76,26 @@
   var DATA_VALUE_MAX_BYTES = 65536;    // 64 KiB of JSON, as UTF-8
   var DATA_GET_MANY_MAX = 50;
   var DATA_LIST_MAX = 100;
+
+  /**
+   * Error reports (errors.report): an error's name, the app's own code, whether the app handled it, and up to 5
+   * file:line frames of the app's own files. Never the message or any other text of the error.
+   */
+  var ERROR_METHOD = 'errors.report';
+  var ERROR_NAME = /^[A-Za-z_$][A-Za-z0-9_$.]{0,63}/; // the longest start of a name that Rante accepts
+  var ERROR_CODE = /^[a-z0-9_.-]{1,64}$/;
+  var FRAME_PATH = /^[A-Za-z0-9._~\/-]{1,256}$/;
+  var FRAME_NUMBER_MAX = 10000000;
+  var ERROR_FRAMES_MAX = 5;
+  var ERROR_REPORTS_PER_MINUTE = 20;
+  var STACK_LINES_MAX = 100;
+  var STACK_LINE_MAX = 2048;
+  /** V8 (Chrome, Edge): "    at name (url:line:column)" or "    at url:line:column", after a "Name: message" line. */
+  var V8_FRAME = /^\s*at\s+(?:.*\()?(\S+):(\d+):(\d+)\)?\s*$/;
+  /** SpiderMonkey (Firefox) and JavaScriptCore (Safari): "name@url:line:column" or "@url:line:column". */
+  var AT_SIGN_FRAME = /^\s*(?:[^@]*@)?(\S+):(\d+):(\d+)\s*$/;
+  /** A version folder, for when the host did not say which version it opened. */
+  var VERSION_SEGMENT = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 
   class RanteError extends Error {
     constructor(code, message) {
@@ -408,6 +429,99 @@
   }
 
   /**
+   * An error's name for a report: error.name, or the type of a thrown value without one ('string', 'undefined'), cut
+   * at the first character Rante does not accept; 'Error' when nothing is left.
+   */
+  function errorName(error) {
+    var name;
+    try {
+      name = error !== null && typeof error === 'object' && typeof error.name === 'string' ? error.name : typeof error;
+    } catch (err) {
+      name = '';
+    }
+    var match = ERROR_NAME.exec(name);
+    return match ? match[0] : 'Error';
+  }
+
+  function errorStack(error) {
+    try {
+      var stack = error !== null && typeof error === 'object' ? error.stack : undefined;
+      return typeof stack === 'string' ? stack : '';
+    } catch (err) {
+      return '';
+    }
+  }
+
+  /**
+   * One frame of a report, or null when it is not in the app's own files. where.origin is the page's own origin
+   * (location.origin: the gallery origin of a bundle app, the entry point's origin of an external app); only addresses
+   * on it count. The path drops the leading /{version}/ folder (where.version, the version the host opened, or a
+   * version-like folder when the host did not say), the query and the hash.
+   */
+  function errorFrame(address, line, column, where) {
+    line = Number(line);
+    column = Number(column);
+    if (!(Math.floor(line) === line && line >= 0 && line <= FRAME_NUMBER_MAX) ||
+        !(Math.floor(column) === column && column >= 0 && column <= FRAME_NUMBER_MAX)) {
+      return null;
+    }
+    if (typeof address !== 'string' || typeof URL !== 'function' || !isObject(where) ||
+        typeof where.origin !== 'string' || !/^https?:\/\/[^\/]+$/.test(where.origin)) {
+      return null;
+    }
+    var url;
+    try {
+      url = new URL(address);
+    } catch (err) {
+      return null;
+    }
+    if (url.origin !== where.origin) return null;
+    var path = url.pathname;
+    var end = path.indexOf('/', 1);
+    if (end > 1) {
+      var folder = path.slice(1, end);
+      var version = typeof where.version === 'string' && where.version ? where.version : null;
+      if (version ? folder === version : VERSION_SEGMENT.test(folder)) path = path.slice(end + 1);
+    }
+    return FRAME_PATH.test(path) ? { path: path, line: line, column: column } : null;
+  }
+
+  /** The first 5 frames of the app's own files in a stack, as V8, SpiderMonkey and JavaScriptCore write it. */
+  function stackFrames(stack, where) {
+    var frames = [];
+    if (typeof stack !== 'string' || stack.length === 0) return frames;
+    var lines = stack.split('\n', STACK_LINES_MAX);
+    // V8 starts with "Name: message", which is never read: only its "at" lines are frames.
+    var v8 = lines.some(function (line) { return /^\s*at\s/.test(line); });
+    for (var i = 0; i < lines.length && frames.length < ERROR_FRAMES_MAX; i++) {
+      if (lines[i].length > STACK_LINE_MAX) continue;
+      var match = (v8 ? V8_FRAME : AT_SIGN_FRAME).exec(lines[i]);
+      var frame = match ? errorFrame(match[1], match[2], match[3], where) : null;
+      if (frame) frames.push(frame);
+    }
+    return frames;
+  }
+
+  /**
+   * The params of an errors.report request: { name, code?, handled, frames }, and nothing else of the error (never its
+   * message). options: reportError's { code, handled }. where: { origin, version }, see errorFrame. place: the
+   * { address, line, column } of a window error event, the frame when the stack has none (a thrown string).
+   */
+  function errorReport(error, options, where, place) {
+    options = isObject(options) ? options : {};
+    var report = { name: errorName(error) };
+    if (typeof options.code === 'string' && ERROR_CODE.test(options.code)) report.code = options.code;
+    report.handled = options.handled !== false;
+    var frames = stackFrames(errorStack(error), where);
+    if (frames.length === 0 && isObject(place)) {
+      var frame = errorFrame(place.address, place.line, place.column, where);
+      if (frame) frames.push(frame);
+    }
+    report.frames = frames;
+    return report;
+  }
+
+  /**
    * Creates an SDK client bound to a window. In a browser the global `Rante` is already such a client; create() exists
    * for tests and for unusual set-ups.
    */
@@ -430,7 +544,10 @@
       pending: {},
       listeners: {},
       tokenCache: null,
-      resize: null
+      resize: null,
+      errorCapture: null,     // the window listeners of init({ reportErrors })
+      errorWindowStart: 0,
+      errorCount: 0
     };
 
     function emit(event, data) {
@@ -509,6 +626,7 @@
             request('frame.ready', {}).catch(function () {});
           }
           if (options.autoResize) startAutoResize();
+          if (options.reportErrors !== false && supportsErrorReports()) startErrorCapture();
           resolve(getHostInfo());
         }
 
@@ -858,6 +976,80 @@
       state.resize = observer;
     }
 
+    // ---- Error reports (errors.report) ----
+
+    function supportsErrorReports() {
+      return state.status === 'connected' && !!state.info && state.info.capabilities.indexOf(ERROR_METHOD) >= 0;
+    }
+
+    /** At most 20 reports a minute leave the app, so an error in a loop cannot use up the host's request rate. */
+    function takeErrorReport() {
+      var t = Date.now();
+      if (!(t - state.errorWindowStart < 60000)) {
+        state.errorWindowStart = t;
+        state.errorCount = 0;
+      }
+      state.errorCount++;
+      return state.errorCount <= ERROR_REPORTS_PER_MINUTE;
+    }
+
+    function pageOrigin() {
+      try {
+        return win.location && typeof win.location.origin === 'string' ? win.location.origin : null;
+      } catch (err) {
+        return null;
+      }
+    }
+
+    /** Never throws and never rejects: reporting an error must not cause another one. */
+    function sendErrorReport(error, reportOptions, place) {
+      try {
+        if (!supportsErrorReports() || !takeErrorReport()) return Promise.resolve();
+        var params = errorReport(error, reportOptions, { origin: pageOrigin(), version: state.info.app.version }, place);
+        return request(ERROR_METHOD, params).then(function () {}, function () {});
+      } catch (err) {
+        return Promise.resolve();
+      }
+    }
+
+    function reportError(error, reportOptions) {
+      return sendErrorReport(error, reportOptions, null);
+    }
+
+    /** Uncaught errors and unhandled promise rejections, reported with handled: false. */
+    function startErrorCapture() {
+      if (state.errorCapture) return;
+      var capture = {
+        error: function (event) {
+          try {
+            if (!event) return;
+            var place = typeof event.filename === 'string' && event.filename
+              ? { address: event.filename, line: event.lineno, column: event.colno } : null;
+            sendErrorReport(event.error, { handled: false }, place);
+          } catch (err) {
+            // A listener that throws would raise another error event.
+          }
+        },
+        rejection: function (event) {
+          try {
+            sendErrorReport(event ? event.reason : undefined, { handled: false }, null);
+          } catch (err) {
+            // as above
+          }
+        }
+      };
+      win.addEventListener('error', capture.error);
+      win.addEventListener('unhandledrejection', capture.rejection);
+      state.errorCapture = capture;
+    }
+
+    function stopErrorCapture() {
+      if (!state.errorCapture) return;
+      win.removeEventListener('error', state.errorCapture.error);
+      win.removeEventListener('unhandledrejection', state.errorCapture.rejection);
+      state.errorCapture = null;
+    }
+
     function on(event, handler) {
       if (typeof event !== 'string' || typeof handler !== 'function') throw new TypeError('on(event, handler) needs a name and a function.');
       (state.listeners[event] = state.listeners[event] || []).push(handler);
@@ -878,6 +1070,7 @@
         state.resize.disconnect();
         state.resize = null;
       }
+      stopErrorCapture();
       if (state.port) {
         state.port.onmessage = null;
         try {
@@ -912,6 +1105,7 @@
       openUrl: openUrl,
       graph: graph,
       data: data,
+      reportError: reportError,
       resize: resize,
       setTitle: setTitle,
       ready: ready,
@@ -941,6 +1135,7 @@
       openUrl: unavailable,
       graph: { get: unavailable, post: unavailable, patch: unavailable, put: unavailable, delete: unavailable, download: unavailable, upload: unavailable },
       data: { get: unavailable, getMany: unavailable, set: unavailable, delete: unavailable, list: unavailable, usage: unavailable },
+      reportError: function () { return Promise.resolve(); },
       resize: unavailable,
       setTitle: unavailable,
       ready: unavailable,
@@ -969,7 +1164,10 @@
       toError: toError,
       graphPathProblem: graphPathProblem,
       graphScope: graphScope,
-      dataKeyProblem: dataKeyProblem
+      dataKeyProblem: dataKeyProblem,
+      errorName: errorName,
+      stackFrames: stackFrames,
+      errorReport: errorReport
     }
   };
 });

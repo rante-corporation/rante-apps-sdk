@@ -1,4 +1,4 @@
-/*! Rante Apps host bridge 0.3.0 - https://github.com/rante-corporation/rante-apps-sdk - MIT License
+/*! Rante Apps host bridge 0.4.0 - https://github.com/rante-corporation/rante-apps-sdk - MIT License
  * The host side of the Rante Apps protocol (docs/protocol.md): the page that embeds an app's iframe answers the app's
  * requests here. This is the reference implementation Rante's own pages follow, and what the SDK is tested against.
  * Every request is checked against the permissions the tenant granted, whatever the app claims.
@@ -25,6 +25,9 @@
  * Developing an app outside Rante: RanteHost.createMemoryAppData().handlers answer Rante.data from memory, with the
  * limits of Rante's own app storage. Without a 'graph.request' handler the bridge answers Rante.graph with
  * not_supported: there is no Rante backend behind it.
+ *
+ * Error reports (errors.report): the bridge always advertises them, checks their shape (a name, a code and file:line
+ * frames, never text), passes each one to handlers['errors.report'] when there is one, and answers { ok: true }.
  */
 (function (root, factory) {
   'use strict';
@@ -34,7 +37,7 @@
 })(typeof self !== 'undefined' ? self : this, function () {
   'use strict';
 
-  var VERSION = '0.3.0';
+  var VERSION = '0.4.0';
   var PROTOCOL_VERSION = 1;
   var APP_ORIGIN = /^https:\/\/[a-z0-9.-]+(:\d{1,5})?$/;
   var DEV_APP_ORIGIN = /^http:\/\/(localhost|127\.0\.0\.1)(:\d{1,5})?$/;
@@ -114,6 +117,19 @@
   /** The limits createMemoryAppData lets a developer lower, to see how the app handles quota_exceeded. */
   var QUOTA_LIMITS = ['tenantBytes', 'tenantKeys', 'userBytes', 'userKeys', 'installationBytes'];
   var BASE64URL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+
+  /**
+   * errors.report: no permission, and no free text. A report is a way out of the frame to the app's publisher, so it
+   * has only these fields, in these shapes: never a message or stack text.
+   */
+  var ERROR_METHOD = 'errors.report';
+  var ERROR_FIELDS = ['name', 'code', 'handled', 'frames'];
+  var ERROR_NAME = /^[A-Za-z_$][A-Za-z0-9_$.]{0,63}$/;
+  var ERROR_CODE = /^[a-z0-9_.-]{1,64}$/;
+  var FRAME_FIELDS = ['path', 'line', 'column'];
+  var FRAME_PATH = /^[A-Za-z0-9._~\/-]{1,256}$/;
+  var FRAME_NUMBER_MAX = 10000000;
+  var ERROR_FRAMES_MAX = 5;
 
   function isObject(value) {
     return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -360,6 +376,50 @@
     return null;
   }
 
+  function onlyFields(object, fields) {
+    return Object.keys(object).every(function (name) { return fields.indexOf(name) >= 0; });
+  }
+
+  function frameNumber(value) {
+    return typeof value === 'number' && Math.floor(value) === value && value >= 0 && value <= FRAME_NUMBER_MAX;
+  }
+
+  /** errors.report: { name?, code?, handled, frames? } with a name or a code, and nothing else. */
+  function errorReportProblem(params) {
+    if (!onlyFields(params, ERROR_FIELDS)) return 'A report has only name, code, handled and frames: never a message.';
+    if (params.name !== undefined && (typeof params.name !== 'string' || !ERROR_NAME.test(params.name))) {
+      return 'name must be 1 to 64 of A-Z, a-z, 0-9, "_", "$" and ".", and start with a letter, "_" or "$".';
+    }
+    if (params.code !== undefined && (typeof params.code !== 'string' || !ERROR_CODE.test(params.code))) {
+      return 'code must be 1 to 64 of a-z, 0-9, "_", "." and "-".';
+    }
+    if (params.name === undefined && params.code === undefined) return 'A report needs a name or a code.';
+    if (typeof params.handled !== 'boolean') return 'handled must be true or false.';
+    if (params.frames === undefined) return null;
+    if (!Array.isArray(params.frames) || params.frames.length > ERROR_FRAMES_MAX) return 'frames must be an array of at most 5 frames.';
+    for (var i = 0; i < params.frames.length; i++) {
+      var frame = params.frames[i];
+      if (!isObject(frame) || !onlyFields(frame, FRAME_FIELDS) || typeof frame.path !== 'string' || !FRAME_PATH.test(frame.path) ||
+          !frameNumber(frame.line) || !frameNumber(frame.column)) {
+        return 'A frame is { path, line, column }: a path of 1 to 256 of A-Z, a-z, 0-9, ".", "_", "~", "/" and "-" ' +
+          '(no query or hash), and a line and a column of 0 to 10000000.';
+      }
+    }
+    return null;
+  }
+
+  /** A checked report as the bridge passes it on: the protocol's fields only. */
+  function errorReportOf(params) {
+    var report = {};
+    if (params.name !== undefined) report.name = params.name;
+    if (params.code !== undefined) report.code = params.code;
+    report.handled = params.handled;
+    if (params.frames !== undefined) {
+      report.frames = params.frames.map(function (frame) { return { path: frame.path, line: frame.line, column: frame.column }; });
+    }
+    return report;
+  }
+
   /**
    * What a request needs before its params are checked in full: { scopes } (any one of them is enough; an empty list
    * needs none), or { error } when it is refused first. For graph.request the method and path come first, then the
@@ -415,6 +475,8 @@
         return dataKeyProblem(params.key) || preconditionProblem(params, false);
       case 'appdata.list':
         return dataListProblem(params);
+      case ERROR_METHOD:
+        return errorReportProblem(params);
       default:
         return null;
     }
@@ -578,7 +640,7 @@
     var helloOrigin = profile.bundle ? OPAQUE_ORIGIN : profile.appOrigin;
     var connectTarget = profile.bundle ? '*' : profile.appOrigin;
 
-    var capabilities = FRAME_METHODS.concat(HANDLED_METHODS.filter(function (m) { return typeof handlers[m] === 'function'; }));
+    var capabilities = FRAME_METHODS.concat([ERROR_METHOD], HANDLED_METHODS.filter(function (m) { return typeof handlers[m] === 'function'; }));
     var port = null;
     var disposed = false;
     var windowStart = 0;
@@ -655,6 +717,19 @@
         else if (method === 'frame.resize') emit('resize', { height: Math.ceil(params.height) });
         else emit('title', { title: params.title });
         respond(current, id, {});
+        return;
+      }
+      if (method === ERROR_METHOD) {
+        // { ok: true } whatever the handler does with the report: the app learns nothing from the answer.
+        var onReport = handlers[ERROR_METHOD];
+        if (typeof onReport === 'function') {
+          var report = errorReportOf(params);
+          var reportContext = { app: { id: app.id, version: app.version }, permissions: granted.slice() };
+          Promise.resolve()
+            .then(function () { return onReport(report, reportContext); })
+            .catch(function () {});
+        }
+        respond(current, id, { ok: true });
         return;
       }
       var handler = HANDLED_METHODS.indexOf(method) >= 0 ? handlers[method] : null;

@@ -44,6 +44,9 @@ const people = await Rante.graph.get('/users', { query: { $top: 20 } }); // need
 const { etag } = await Rante.data.set('user', 'settings', { compact: true }); // needs "appdata.user"
 const item = await Rante.data.get('user', 'settings');       // { key, value, etag, updatedAt } or null
 await Rante.data.set('user', 'settings', { compact: false }, { ifMatch: etag }); // 'conflict' if it changed since
+
+// Errors: uncaught ones are reported by themselves; report the ones you catch, with your own code
+try { await save(); } catch (err) { Rante.reportError(err, { code: 'save-failed' }); } // never sends the message
 ```
 
 Ask for permissions in your [manifest.json](../../docs/manifest.md#permissions). A call without the permission fails
@@ -53,7 +56,7 @@ with `code: 'permission_denied'`; Rante's host refuses it as well, whatever the 
 
 | Method | Returns | Notes |
 |---|---|---|
-| `init(options?)` | `Promise<HostInfo>` | Connects to Rante. Options: `appId` (your client ID, checked by the host), `timeoutMs` (10000), `ready` (true: tell Rante the app loaded as soon as it connects), `autoResize` (false: report the page height whenever it changes), `hostOrigins` (`['https://portal.rante.com']`). Later calls return the same promise. |
+| `init(options?)` | `Promise<HostInfo>` | Connects to Rante. Options: `appId` (your client ID, checked by the host), `timeoutMs` (10000), `ready` (true: tell Rante the app loaded as soon as it connects), `autoResize` (false: report the page height whenever it changes), `hostOrigins` (`['https://portal.rante.com']`), `reportErrors` (true: report uncaught errors and unhandled promise rejections, see [Error reports](#error-reports)). Later calls return the same promise. |
 | `getHostInfo()` | `HostInfo \| null` | `{ protocol, host, app, permissions, capabilities, locale, theme }` |
 | `isConnected()` | `boolean` | |
 | `hasPermission(scope)` | `boolean` | Whether the tenant granted the scope. |
@@ -75,6 +78,7 @@ with `code: 'permission_denied'`; Rante's host refuses it as well, whatever the 
 | `data.delete(scope, key, { ifMatch? })` | `Promise<void>` | A key without a value is fine, unless `ifMatch` is given. |
 | `data.list(scope, { prefix?, cursor?, limit? })` | `Promise<{ items: [{ key, etag, bytes, updatedAt }], cursor }>` | In key order, up to 100 a page; pass `cursor` back for the next page until it is `null`. |
 | `data.usage()` | `Promise<{ tenant?, user? }>` | `{ bytes, keys, maxBytes, maxKeys }` for each granted scope. |
+| `reportError(error, { code?, handled? })` | `Promise<void>` | No permission. Sends the error's name, your `code` (1 to 64 of `a-z 0-9 _ . -`), `handled` (default true) and up to 5 file:line frames of your own files; never the message. Never rejects; sends nothing when the host does not support `errors.report`. See [Error reports](#error-reports). |
 | `resize(height?)` | `Promise<void>` | Measures the page when `height` is omitted. |
 | `setTitle(title)` | `Promise<void>` | Up to 100 characters. |
 | `ready()` | `Promise<void>` | After `init({ ready: false })`, when your app has rendered. |
@@ -102,6 +106,32 @@ from a newer host that this SDK does not know arrives as `host_error`, with the 
 - The SDK talks only to `https://portal.rante.com`. Outside Rante, `init()` fails with `not_in_host` (no parent
   frame) or `timeout`.
 
+## Error reports
+
+Rante shows an app's publisher how often its errors happen. After `init()`, the SDK reports uncaught errors and
+unhandled promise rejections by itself (`handled: false`), and `reportError()` reports the ones your code catches.
+
+What a report holds, and all it holds:
+
+- the error's name: the longest start of `error.name` (or of the type of a thrown value without one, such as
+  `string`) that Rante accepts, up to 64 of `A-Z a-z 0-9 _ $ .` starting with a letter, `_` or `$`; `Error` when
+  there is none;
+- your `code`, when it is 1 to 64 of `a-z 0-9 _ . -`;
+- whether it was handled;
+- up to 5 frames of `error.stack` (as Chrome, Edge, Firefox and Safari write it) in your own files: only files on
+  your page's own origin, as `{ path, line, column }`. A bundle app's path is relative to its version folder
+  (`assets/app.js`); the query and the hash are dropped.
+
+**Never the message**, the rest of the stack, or anything else the error holds: the SDK does not read them.
+
+Publishers see counts only: how often each kind of error happened, in how many tenants and in which versions of the
+app, never who it happened to. The SDK sends at most 20 reports a minute, and only to a host that lists
+`errors.report` in its capabilities.
+
+To turn off the automatic reports, call `Rante.init({ reportErrors: false })`; then only the errors you pass to
+`reportError()` are reported. Details: [the protocol](../../docs/protocol.md#error-reports) and
+[the security model](../../docs/security.md#error-reports).
+
 ## Host bridge
 
 `@rante/sdk/host` (`rante-host.js`) is the other side of the protocol: the reference for the code Rante's pages use
@@ -119,7 +149,8 @@ To try an app's data calls outside Rante, give the bridge the handlers of `creat
 works from memory, with the limits and rules of Rante's own app storage (`APPDATA_LIMITS`). Options: `userId` (who is
 using the app), `tenantAdmin` (whether they may change `admin/` keys), and `limits` to lower a quota and see how the
 app handles `quota_exceeded`. `Rante.graph` needs Rante itself: without a `graph.request` handler the bridge answers
-`not_supported`.
+`not_supported`. The bridge always advertises `errors.report`, checks each report and answers `{ ok: true }`; give it
+an `errors.report` handler to see the reports while you develop.
 
 ```js
 import { createBundleBridge, createMemoryAppData } from '@rante/sdk/host';
