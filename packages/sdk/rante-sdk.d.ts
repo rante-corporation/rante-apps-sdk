@@ -1,4 +1,4 @@
-// Type definitions for @rante/sdk 0.3.0 (rante-sdk.js).
+// Type definitions for @rante/sdk 0.4.0 (rante-sdk.js).
 
 export type RantePermission =
   | 'user.read'
@@ -49,6 +49,11 @@ export interface RanteInitOptions {
   autoResize?: boolean;
   /** The host pages allowed to talk to the app. Default ['https://portal.rante.com']. */
   hostOrigins?: string[];
+  /**
+   * Report uncaught errors and unhandled promise rejections to Rante, as reportError does with handled: false (default
+   * true; only when the host supports error reports). Pass false to report only what your code passes to reportError.
+   */
+  reportErrors?: boolean;
 }
 
 export interface RanteHostInfo {
@@ -212,6 +217,13 @@ export interface RanteData {
   usage(): Promise<RanteDataUsage>;
 }
 
+export interface RanteReportErrorOptions {
+  /** Your own code for the error, such as 'save-failed': 1 to 64 of a-z 0-9 _ . - (any other value is left out). */
+  code?: string;
+  /** Whether your code caught the error (default true). Errors the SDK catches by itself are sent with false. */
+  handled?: boolean;
+}
+
 export interface RanteRequestOptions {
   timeoutMs?: number;
   /** Objects (such as an ArrayBuffer) to transfer to the host instead of copying them. */
@@ -243,6 +255,14 @@ export interface RanteClient {
   readonly graph: RanteGraph;
   /** The app's own storage. Needs 'appdata.user' and/or 'appdata.tenant'. */
   readonly data: RanteData;
+  /**
+   * Reports an error to Rante, which shows the app's publisher how often it happens (counts only, never who). It sends
+   * the error's name (error.name, or the type of a thrown value that has none), options.code, whether it was handled,
+   * and up to 5 file:line:column frames of the app's own files from error.stack. Never the message or any other text.
+   * Needs no permission. Resolves once the host has the report; never rejects. Sends nothing when the host does not
+   * support error reports (supports('errors.report')), and at most 20 reports a minute.
+   */
+  reportError(error: unknown, options?: RanteReportErrorOptions): Promise<void>;
   /** Tells the host the frame's height; measures the page when height is omitted. */
   resize(height?: number): Promise<void>;
   setTitle(title: string): Promise<void>;

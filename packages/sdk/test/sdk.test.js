@@ -14,12 +14,14 @@ const APP = { id: '3f2b8c1e-7d4a-4e9b-a6c5-1d2e3f4a5b6c', version: '1.0.0' };
 
 class FakeWindow {
   // origin 'null' is an opaque origin (a sandboxed document without allow-same-origin); options.search is the query of
-  // the window's own address, as location.search gives it.
+  // the window's own address, as location.search gives it, and options.locationOrigin the origin of that address, as
+  // location.origin gives it (a sandboxed document's address still has the gallery origin).
   constructor(origin, options) {
     this.origin = origin;
-    this.location = { search: (options && options.search) || '' };
+    this.location = { search: (options && options.search) || '', origin: (options && options.locationOrigin) || origin };
     this.received = [];
     this.listeners = new Set();
+    this.handlers = {}; // other events: error, unhandledrejection
     this.parent = this;
     this.setTimeout = setTimeout;
     this.clearTimeout = clearTimeout;
@@ -29,8 +31,16 @@ class FakeWindow {
     this.MessageChannel = MessageChannel;
     this.sent = [];
   }
-  addEventListener(type, fn) { if (type === 'message') this.listeners.add(fn); }
-  removeEventListener(type, fn) { if (type === 'message') this.listeners.delete(fn); }
+  addEventListener(type, fn) {
+    if (type === 'message') this.listeners.add(fn);
+    else (this.handlers[type] = this.handlers[type] || new Set()).add(fn);
+  }
+  removeEventListener(type, fn) {
+    if (type === 'message') this.listeners.delete(fn);
+    else if (this.handlers[type]) this.handlers[type].delete(fn);
+  }
+  listenerCount(type) { return this.handlers[type] ? this.handlers[type].size : 0; }
+  dispatch(type, event) { for (const fn of Array.from(this.handlers[type] || [])) fn(event); }
   deliver(data, origin, source, ports) {
     const event = { data: structuredClone(data), origin, source, ports: ports || [] };
     setImmediate(() => { for (const fn of Array.from(this.listeners)) fn(event); });
@@ -352,7 +362,7 @@ function setupBundle(t, options) {
   options = options || {};
   const hostWin = new FakeWindow(HOST_ORIGIN);
   const search = options.search === undefined ? `?rante_frame=${BUNDLE_TOKEN}` : options.search;
-  const appWin = new FakeWindow(options.appWindowOrigin || 'null', { search });
+  const appWin = new FakeWindow(options.appWindowOrigin || 'null', { search, locationOrigin: APP_ORIGIN });
   const iframe = frame(hostWin, appWin);
   const events = [];
   const bridge = RanteHost.createBundleBridge(Object.assign({
@@ -880,4 +890,294 @@ test('Rante.graph and Rante.data: not_connected before init, not_in_host outside
   await assert.rejects(Rante.graph.get('/me'), { code: 'not_in_host' });
   await assert.rejects(Rante.graph.upload('/drive/items', new Uint8Array(1)), { code: 'not_in_host' });
   await assert.rejects(Rante.data.list('user'), { code: 'not_in_host' });
+});
+
+// Error reports (0.4.0): errors.report carries an error's name, the app's own code and file:line frames of the app's
+// own files, never the message. The SDK sends it only to a host that lists it in capabilities.
+
+const SECRET = 'Card 4111 1111 1111 1111 declined for ada@example.com';
+const WHERE = { origin: APP_ORIGIN, version: '1.0.0' };
+
+/** A reference bridge that keeps the reports it gets. */
+function setupReports(t, options) {
+  options = options || {};
+  const reports = [];
+  const ctx = setup(t, {
+    bridge: Object.assign({
+      handlers: { 'errors.report': (report) => { reports.push(report); } },
+      maxRequestsPerSecond: 1000
+    }, options.bridge)
+  });
+  return Object.assign(ctx, { reports });
+}
+
+/** A host page that answers hello itself, listing only the given capabilities, and keeps the methods it is asked. */
+function setupBareHost(t, capabilities) {
+  const hostWin = new FakeWindow(HOST_ORIGIN);
+  const appWin = new FakeWindow(APP_ORIGIN);
+  frame(hostWin, appWin);
+  const methods = [];
+  hostWin.addEventListener('message', (event) => {
+    if (!event.data || event.data.type !== 'hello') return;
+    const channel = new MessageChannel();
+    t.after(() => channel.port1.close());
+    channel.port1.onmessage = (e) => {
+      methods.push(e.data.method);
+      channel.port1.postMessage({ id: e.data.id, result: {} });
+    };
+    event.source.postMessage({
+      rante: 1, type: 'connect', nonce: event.data.nonce, protocol: 1, host: { name: 'portal' }, app: APP,
+      permissions: [], capabilities, locale: 'en-US', theme: 'light'
+    }, APP_ORIGIN, [channel.port2]);
+  });
+  const sdk = Rante.create(appWin);
+  t.after(() => sdk.disconnect());
+  return { sdk, appWin, methods };
+}
+
+async function until(check) {
+  for (let i = 0; i < 100 && !check(); i++) await new Promise((r) => setTimeout(r, 10));
+}
+
+test('errors: reportError sends the name, the code and the app\'s own frames, never the message', async (t) => {
+  const { sdk, reports } = setupReports(t);
+  const info = await sdk.init();
+  assert.ok(info.capabilities.includes('errors.report'));
+  assert.equal(sdk.supports('errors.report'), true);
+  const error = new TypeError(SECRET);
+  error.stack = `TypeError: ${SECRET}\n` +
+    `    at saveCard (${APP_ORIGIN}/1.0.0/assets/app-3f9a1c.js:120:17)\n` +
+    `    at ${APP_ORIGIN}/1.0.0/index.html?rante_frame=${BUNDLE_TOKEN}#/cards:9:2\n`;
+  error.detail = SECRET;
+  assert.equal(await sdk.reportError(error, { code: 'card.save-failed' }), undefined);
+  await sdk.reportError(new Error(SECRET), { handled: false });
+  assert.deepEqual(reports, [
+    {
+      name: 'TypeError', code: 'card.save-failed', handled: true,
+      frames: [{ path: 'assets/app-3f9a1c.js', line: 120, column: 17 }, { path: 'index.html', line: 9, column: 2 }]
+    },
+    { name: 'Error', handled: false, frames: [] }
+  ]);
+  const sent = JSON.stringify(reports);
+  for (const part of ['4111', 'ada@', 'declined', 'rante_frame', BUNDLE_TOKEN, 'cards']) assert.ok(!sent.includes(part), part);
+
+  // What the SDK builds has exactly these fields, whatever the error holds.
+  const report = Rante.internals.errorReport(Object.assign(new Error(SECRET), { code: 'raw', cause: SECRET }), { code: 'ok' }, WHERE);
+  assert.deepEqual(Object.keys(report), ['name', 'code', 'handled', 'frames']);
+  assert.equal(report.code, 'ok');
+  assert.ok(!JSON.stringify(report).includes('4111'));
+});
+
+test('errors: frames are read from V8 (Chrome, Edge), SpiderMonkey (Firefox) and JavaScriptCore (Safari) stacks', () => {
+  const { stackFrames } = Rante.internals;
+  const expected = [
+    { path: 'assets/app.js', line: 120, column: 17 },
+    { path: 'assets/app.js', line: 200, column: 5 },
+    { path: 'assets/vendor.js', line: 3, column: 9 }
+  ];
+  const chrome = [
+    `TypeError: ${SECRET} (${APP_ORIGIN}/1.0.0/assets/message.js:1:1)`, // the message line is never read
+    `    at renderTotals (${APP_ORIGIN}/1.0.0/assets/app.js:120:17)`,
+    `    at ${APP_ORIGIN}/1.0.0/assets/app.js:200:5`,
+    '    at Array.forEach (<anonymous>)',
+    `    at eval (eval at run (${APP_ORIGIN}/1.0.0/assets/app.js:1:1), <anonymous>:1:1)`,
+    `    at async new Loader (${APP_ORIGIN}/1.0.0/assets/vendor.js:3:9)`
+  ].join('\n');
+  const firefox = [
+    `renderTotals@${APP_ORIGIN}/1.0.0/assets/app.js:120:17`,
+    `@${APP_ORIGIN}/1.0.0/assets/app.js:200:5`,
+    `@${APP_ORIGIN}/1.0.0/assets/app.js line 2 > eval:1:1`,
+    `async*Loader/<@${APP_ORIGIN}/1.0.0/assets/vendor.js?v=2#top:3:9`,
+    ''
+  ].join('\n');
+  const safari = [
+    `renderTotals@${APP_ORIGIN}/1.0.0/assets/app.js:120:17`,
+    `global code@${APP_ORIGIN}/1.0.0/assets/app.js:200:5`,
+    'forEach@[native code]',
+    `module code@${APP_ORIGIN}/1.0.0/assets/vendor.js:3:9`
+  ].join('\n');
+  for (const [browser, stack] of [['Chrome', chrome], ['Firefox', firefox], ['Safari', safari]]) {
+    assert.deepEqual(stackFrames(stack, WHERE), expected, browser);
+    assert.deepEqual(stackFrames(stack.replace(/\n/g, '\r\n'), WHERE), expected, `${browser}, CRLF`);
+  }
+  const deep = Array.from({ length: 8 }, (_, i) => `    at f${i} (${APP_ORIGIN}/1.0.0/app.js:${i + 1}:1)`);
+  assert.deepEqual(stackFrames(['Error: x'].concat(deep).join('\n'), WHERE).map((f) => f.line), [1, 2, 3, 4, 5]);
+  assert.deepEqual(stackFrames('', WHERE), []);
+  assert.deepEqual(stackFrames(undefined, WHERE), []);
+  assert.deepEqual(stackFrames(`Error: ${SECRET}`, WHERE), []);
+});
+
+test('errors: only frames in files on the page\'s own origin are kept', () => {
+  const { stackFrames } = Rante.internals;
+  const others = [
+    'https://cdn.example.com/lib.js',
+    `${APP_ORIGIN}:8443/1.0.0/app.js`,
+    `${APP_ORIGIN.replace('https:', 'http:')}/1.0.0/app.js`,
+    `${APP_ORIGIN}.evil.example/1.0.0/app.js`,
+    'https://portal.rante.com/assets/index.js',
+    'chrome-extension://abcdefghijklmnop/content.js',
+    'webpack-internal:///./src/app.js',
+    `blob:${APP_ORIGIN}/5c1e-77`,
+    '/1.0.0/app.js'
+  ];
+  const stack = ['Error: x'].concat(others.map((url) => `    at f (${url}:1:1)`), `    at g (${APP_ORIGIN}/1.0.0/app.js:2:3)`).join('\n');
+  assert.deepEqual(stackFrames(stack, WHERE), [{ path: 'app.js', line: 2, column: 3 }]);
+  // An origin that is not an http(s) origin keeps nothing.
+  assert.deepEqual(stackFrames(stack, { origin: 'null', version: '1.0.0' }), []);
+  assert.deepEqual(stackFrames(stack, {}), []);
+  assert.deepEqual(stackFrames(stack, undefined), []);
+});
+
+test('errors: the path drops the /{version}/ folder of the app\'s version, and the query and hash', () => {
+  const { stackFrames } = Rante.internals;
+  const paths = (where, urls) =>
+    stackFrames(['Error: x'].concat(urls.map((u) => `    at f (${APP_ORIGIN}${u}:1:1)`)).join('\n'), where).map((f) => f.path);
+  assert.deepEqual(paths(WHERE, ['/1.0.0/app.js', '/1.0.0/assets/app.js?v=2#x', '/2.0.0/app.js', '/static/js/main.js', '/1.0.0x/app.js']),
+    ['app.js', 'assets/app.js', '/2.0.0/app.js', '/static/js/main.js', '/1.0.0x/app.js']);
+  assert.deepEqual(paths({ origin: APP_ORIGIN, version: '1.0.0+build.5' }, ['/1.0.0+build.5/app.js']), ['app.js']);
+  // When the host did not say which version it opened, a version-like first folder is dropped.
+  assert.deepEqual(paths({ origin: APP_ORIGIN }, ['/1.2.3/app.js', '/1.2.3-beta.1/app.js', '/v1/app.js', '/static/app.js']),
+    ['app.js', 'app.js', '/v1/app.js', '/static/app.js']);
+  // Paths and numbers Rante does not accept are left out.
+  assert.deepEqual(paths(WHERE, ['/1.0.0/my%20app.js', '/1.0.0/caf%C3%A9.js', `/1.0.0/${'a'.repeat(257)}`, '/1.0.0/']), []);
+  assert.deepEqual(paths(WHERE, [`/1.0.0/${'a'.repeat(256)}`]), ['a'.repeat(256)]);
+  const numbers = `Error: x\n    at f (${APP_ORIGIN}/1.0.0/app.js:10000001:1)\n    at g (${APP_ORIGIN}/1.0.0/app.js:10000000:0)`;
+  assert.deepEqual(stackFrames(numbers, WHERE), [{ path: 'app.js', line: 10000000, column: 0 }]);
+});
+
+test('errors: names and codes are cut to what Rante accepts', () => {
+  const { errorName, errorReport } = Rante.internals;
+  const named = (name) => Object.assign(new Error(SECRET), { name });
+  assert.equal(errorName(new TypeError(SECRET)), 'TypeError');
+  assert.equal(errorName(named('Payment.Declined_$2')), 'Payment.Declined_$2');
+  assert.equal(errorName(named(`Declined ${SECRET}`)), 'Declined');
+  assert.equal(errorName(named('Declined:4111')), 'Declined');
+  assert.equal(errorName(named('a'.repeat(100))), 'a'.repeat(64));
+  assert.equal(errorName(named('1st')), 'Error');
+  assert.equal(errorName(named('.hidden')), 'Error');
+  assert.equal(errorName(named('')), 'Error');
+  assert.equal(errorName(named('\u00c9chec')), 'Error');
+  assert.equal(errorName(named(42)), 'object'); // not a string: the type of the value
+  assert.equal(errorName(SECRET), 'string');
+  assert.equal(errorName(42), 'number');
+  assert.equal(errorName(undefined), 'undefined');
+  assert.equal(errorName(null), 'object');
+  assert.equal(errorName({ get name() { throw new Error(SECRET); } }), 'Error');
+
+  for (const code of ['save-failed', 'card.declined_2', 'a'.repeat(64), '0']) {
+    assert.equal(errorReport(new Error(SECRET), { code }, WHERE).code, code, code);
+  }
+  for (const code of ['Save-Failed', 'save failed', '', 'a'.repeat(65), 'caf\u00e9', 'a/b', 42, null]) {
+    assert.ok(!('code' in errorReport(new Error(SECRET), { code }, WHERE)), String(code));
+  }
+  assert.equal(errorReport(new Error(SECRET), undefined, WHERE).handled, true);
+  assert.equal(errorReport(new Error(SECRET), { handled: false }, WHERE).handled, false);
+  assert.equal(errorReport(new Error(SECRET), 'not options', WHERE).name, 'Error');
+});
+
+test('errors: the host refuses any other shape, and answers { ok: true } whatever its handler does', async (t) => {
+  const { sdk } = setupReports(t, {
+    bridge: { handlers: { 'errors.report': () => { throw new Error('the report store is down'); } } }
+  });
+  await sdk.init();
+  const f = { path: 'app.js', line: 1, column: 1 };
+  const refused = [
+    {}, { handled: true }, { name: 'Error' }, { name: 'Error', handled: 'yes' },
+    { name: 'Error', handled: true, message: SECRET }, { name: 'Error', handled: true, stack: 'x' },
+    { name: '1st', handled: true }, { name: 'Error x', handled: true }, { name: 'a'.repeat(65), handled: true },
+    { code: 'Save', handled: true }, { name: 'Error', code: '', handled: true }, { name: null, code: 'x', handled: true },
+    { name: 'Error', handled: true, frames: [f, f, f, f, f, f] },
+    { name: 'Error', handled: true, frames: 'app.js:1:1' },
+    { name: 'Error', handled: true, frames: [Object.assign({}, f, { path: 'app.js?v=1' })] },
+    { name: 'Error', handled: true, frames: [Object.assign({}, f, { path: '' })] },
+    { name: 'Error', handled: true, frames: [Object.assign({}, f, { line: 10000001 })] },
+    { name: 'Error', handled: true, frames: [Object.assign({}, f, { column: 1.5 })] },
+    { name: 'Error', handled: true, frames: [Object.assign({}, f, { line: -1 })] },
+    { name: 'Error', handled: true, frames: [Object.assign({}, f, { text: SECRET })] },
+    { name: 'Error', handled: true, frames: [null] }
+  ];
+  for (const params of refused) {
+    await assert.rejects(sdk.request('errors.report', params), { code: 'invalid_request' }, JSON.stringify(params));
+  }
+  assert.deepEqual(await sdk.request('errors.report', { code: 'save-failed', handled: false }), { ok: true });
+  assert.deepEqual(await sdk.request('errors.report', { name: 'Error', handled: true, frames: [] }), { ok: true });
+  assert.deepEqual(await sdk.request('errors.report', { name: 'Error', code: 'x', handled: true, frames: [f, f, f, f, f] }), { ok: true });
+  assert.equal(await sdk.reportError(new Error(SECRET)), undefined);
+  assert.equal(RanteHost.internals.paramsProblem('errors.report', { name: '$x.y_z', handled: false }), null);
+});
+
+test('errors: without errors.report in the host\'s capabilities nothing is sent and nothing is listened to', async (t) => {
+  const { sdk, appWin, methods } = setupBareHost(t, ['frame.ready', 'context.get']);
+  await sdk.init();
+  assert.equal(sdk.supports('errors.report'), false);
+  assert.equal(appWin.listenerCount('error'), 0);
+  assert.equal(appWin.listenerCount('unhandledrejection'), 0);
+  assert.equal(await sdk.reportError(new Error(SECRET), { code: 'x' }), undefined);
+  await new Promise((r) => setTimeout(r, 20));
+  assert.deepEqual(methods, ['frame.ready']);
+  // Before init, and outside a browser, reportError resolves and sends nothing as well.
+  assert.equal(await Rante.create(new FakeWindow(APP_ORIGIN)).reportError(new Error(SECRET)), undefined);
+  assert.equal(await Rante.reportError(new Error(SECRET)), undefined);
+});
+
+test('errors: init reports uncaught errors and unhandled rejections, with listeners added once', async (t) => {
+  const { sdk, appWin, reports } = setupReports(t);
+  await sdk.init();
+  await sdk.init();
+  assert.equal(appWin.listenerCount('error'), 1);
+  assert.equal(appWin.listenerCount('unhandledrejection'), 1);
+
+  const error = new RangeError(SECRET);
+  error.stack = `RangeError: ${SECRET}\n    at tick (${APP_ORIGIN}/1.0.0/app.js:7:3)`;
+  appWin.dispatch('error', { error, message: `Uncaught RangeError: ${SECRET}`, filename: `${APP_ORIGIN}/1.0.0/other.js`, lineno: 1, colno: 1 });
+  appWin.dispatch('unhandledrejection', { reason: Object.assign(new Error(SECRET), { name: 'AbortError', stack: '' }) });
+  // A thrown string has no stack: the event's own place is the frame.
+  appWin.dispatch('error', { error: SECRET, message: `Uncaught ${SECRET}`, filename: `${APP_ORIGIN}/1.0.0/app.js?x=1`, lineno: 12, colno: 5 });
+  appWin.dispatch('unhandledrejection', { reason: undefined });
+  appWin.dispatch('error', null); // ignored, and never throws
+  await until(() => reports.length === 4);
+  assert.deepEqual(reports, [
+    { name: 'RangeError', handled: false, frames: [{ path: 'app.js', line: 7, column: 3 }] },
+    { name: 'AbortError', handled: false, frames: [] },
+    { name: 'string', handled: false, frames: [{ path: 'app.js', line: 12, column: 5 }] },
+    { name: 'undefined', handled: false, frames: [] }
+  ]);
+  assert.ok(!JSON.stringify(reports).includes('4111'));
+
+  // disconnect removes the listeners; the next connection adds them again, once.
+  sdk.disconnect();
+  assert.equal(appWin.listenerCount('error'), 0);
+  assert.equal(appWin.listenerCount('unhandledrejection'), 0);
+  await sdk.init();
+  assert.equal(appWin.listenerCount('error'), 1);
+  assert.equal(appWin.listenerCount('unhandledrejection'), 1);
+});
+
+test('errors: init({ reportErrors: false }) adds no listeners; reportError still works', async (t) => {
+  const { sdk, appWin, reports } = setupReports(t);
+  await sdk.init({ reportErrors: false });
+  assert.equal(appWin.listenerCount('error'), 0);
+  assert.equal(appWin.listenerCount('unhandledrejection'), 0);
+  await sdk.reportError(new Error(SECRET), { code: 'manual' });
+  assert.deepEqual(reports, [{ name: 'Error', code: 'manual', handled: true, frames: [] }]);
+});
+
+test('errors: at most 20 reports a minute leave the app', async (t) => {
+  const { sdk, reports } = setupReports(t);
+  await sdk.init();
+  await Promise.all(Array.from({ length: 25 }, (_, i) => sdk.reportError(new Error(SECRET), { code: `e${i}` })));
+  assert.equal(reports.length, 20);
+  assert.deepEqual(reports.slice(0, 2).map((r) => r.code), ['e0', 'e1']);
+});
+
+test('errors: a bundle app in an opaque origin reports paths in its version folder', async (t) => {
+  const reports = [];
+  const { sdk } = setupBundle(t, { bridge: { handlers: { 'errors.report': (r) => { reports.push(r); } } } });
+  await sdk.init();
+  const error = new Error(SECRET);
+  error.stack = `Error: ${SECRET}\n    at go (${APP_ORIGIN}/1.0.0/js/app.js:4:2)\n    at ${APP_ORIGIN}/1.0.0/index.html?rante_frame=${BUNDLE_TOKEN}:1:1`;
+  await sdk.reportError(error);
+  assert.deepEqual(reports, [{
+    name: 'Error', handled: true, frames: [{ path: 'js/app.js', line: 4, column: 2 }, { path: 'index.html', line: 1, column: 1 }]
+  }]);
 });

@@ -130,6 +130,7 @@ answers each request exactly once:
 | `appdata.delete` | by `scope` | `{ scope, key, ifMatch? }` | `{}`, also when the key had no value |
 | `appdata.list` | by `scope` | `{ scope, prefix?, cursor?, limit? (1-100) }` | `{ items: [{ key, etag, bytes, updatedAt }], cursor }` |
 | `appdata.usage` | `appdata.user` or `appdata.tenant` | `{}` | `{ tenant?, user? }`, each `{ bytes, keys, maxBytes, maxKeys }`, for the scopes granted |
+| `errors.report` | none | `{ name?, code?, handled, frames? }` | `{ ok: true }`: see [Error reports](#error-reports) |
 
 The host checks the permission of every request against what the tenant granted, whatever the app claims or the SDK
 checked. Requests over the host's rate (20 per second by default) get `rate_limited`.
@@ -232,6 +233,43 @@ each value as JSON, in UTF-8 bytes.
 `rante-host.js` checks the scope, its permission, keys, values and preconditions before it calls its `appdata.*`
 handlers. `createMemoryAppData()` gives handlers that keep the data in memory with the same limits and rules, for
 developing an app outside Rante.
+
+## Error reports
+
+`errors.report` tells Rante about an error in the app, so that the app's publisher can see how often it happens. It
+needs no permission. A host that takes reports lists `errors.report` in `capabilities`.
+
+**Params.** A report has these fields and no others: no message, no stack text, no free field.
+
+| Field | Rules |
+|---|---|
+| `name` | optional: 1 to 64 of `A-Z a-z 0-9 _ $ .`, starting with a letter, `_` or `$`, such as `TypeError` |
+| `code` | optional: the app's own code for the error, 1 to 64 of `a-z 0-9 _ . -`, such as `save-failed` |
+| `handled` | `true` when the app caught the error itself, `false` when nothing did |
+| `frames` | optional: at most 5 `{ path, line, column }`, the top of the stack first. `path` is 1 to 256 of `A-Z a-z 0-9 . _ ~ / -`, without the query or the hash: for a bundle app the file relative to its version folder (`assets/app.js`), for an external app its path on the app's origin (`/static/app.js`). `line` and `column` are whole numbers from 0 to 10,000,000 |
+
+A report needs a `name` or a `code`. Anything else is `invalid_request`.
+
+**Result.** `{ ok: true }`, also when the host drops the report. The Rante host takes at most 20 reports a minute from
+a frame, and passes the same report (the same name, code and top frame) on to Rante at most once a minute, with a
+count of the repeats. Rante also counts errors of its own for the app: the frame could not open, the app did not say
+hello within 15 seconds of loading, or the host refused one of the app's requests.
+
+**What the publisher sees.** Counts only: for each kind of error (its name, code and frames), how many times it
+happened, in how many tenants and in which versions of the app. Never who it happened to.
+
+**The SDK.** `Rante.reportError(error, { code?, handled? })` sends a report, with `handled: true` unless you say
+otherwise. After `Rante.init()`, the SDK also reports the window's `error` and `unhandledrejection` events with
+`handled: false`; `Rante.init({ reportErrors: false })` turns that off. It takes the name from `error.name` (or the
+type of a thrown value without one, such as `string`), cut to the longest start that the rules above accept (`Error`
+when there is none), sends `code` only when it follows the rules, and reads the frames from `error.stack` as V8
+(Chrome, Edge), SpiderMonkey (Firefox) and JavaScriptCore (Safari) write it. It keeps only frames on the page's own
+origin (`location.origin`), and drops the leading `/{version}/` folder of the version the host opened, the query and
+the hash. It never reads the message. It sends nothing to a host without `errors.report`, sends at most 20 reports a
+minute, and its promise never rejects.
+
+`rante-host.js` always lists `errors.report`, checks the params, passes the report to its `errors.report` handler
+when it has one, and answers `{ ok: true }`.
 
 ## Events
 
