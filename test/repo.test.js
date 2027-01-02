@@ -1,5 +1,6 @@
 'use strict';
-// Repository-level checks: copies stay identical, the JSON Schema agrees with the CLI, the examples are valid.
+// Repository-level checks: copies stay identical, the JSON Schemas agree with the CLI and the docs, the examples and
+// the conformance cases are valid.
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
@@ -63,6 +64,59 @@ test('the token conformance cases are well formed', () => {
   }
   const doc2 = read('docs/tokens.md').toString();
   for (const code of codes.filter(Boolean)) assert.ok(doc2.includes('`' + code + '`'), code);
+});
+
+test('the event conformance cases are well formed', () => {
+  const doc = JSON.parse(read('conformance/events.json'));
+  const codes = [null, 'invalid_request', 'invalid_key', 'authentication_failed', 'invalid_issuer', 'invalid_audience'];
+  const signs = ['es256', 'es256-second', 'other-key', 'rs256', 'hs256-public-key', 'none'];
+  const fields = ['name', 'expect', 'claims', 'header', 'sign', 'tamper', 'raw', 'pad', 'options', 'event', 'challengeResponse'];
+  const options = ['appId', 'issuer', 'maxAgeSeconds', 'clockSkewSeconds'];
+  const names = new Set();
+  for (const c of doc.cases) {
+    assert.ok(codes.includes(c.expect), `${c.name}: expect ${JSON.stringify(c.expect)}`);
+    assert.ok(!names.has(c.name), `duplicate case ${c.name}`);
+    names.add(c.name);
+    if (c.sign !== undefined) assert.ok(signs.includes(c.sign), c.name);
+    for (const k of Object.keys(c)) assert.ok(fields.includes(k), `${c.name}: ${k}`);
+    for (const k of Object.keys(c.options || {})) assert.ok(options.includes(k), `${c.name}: option ${k}`);
+    if (c.event !== undefined || c.challengeResponse !== undefined) {
+      assert.equal(c.expect, null, `${c.name}: only an accepted case has a result`);
+    }
+  }
+  const text = read('docs/events.md').toString();
+  for (const code of codes.filter(Boolean)) assert.ok(text.includes('`' + code + '`'), code);
+  assert.ok(text.includes('`' + doc.issuer + '`'), 'docs/events.md names the issuer');
+});
+
+test('the events JSON Schema and docs/events.md have the same event types', () => {
+  const schema = JSON.parse(read('schema/events.schema.json'));
+  const conformance = JSON.parse(read('conformance/events.json'));
+  const doc = read('docs/events.md').toString();
+  const prefix = 'urn:rante:app-events:';
+  const events = schema.properties.events;
+  assert.equal(events.minProperties, 1);
+  assert.equal(events.maxProperties, 1);
+  const types = Object.keys(events.properties).map((urn) => {
+    assert.ok(urn.startsWith(prefix), urn);
+    const name = urn.slice(prefix.length);
+    assert.equal(events.properties[urn].$ref, '#/$defs/' + name, urn);
+    assert.ok(schema.$defs[name], '$defs/' + name);
+    return name;
+  });
+  const documented = [...doc.matchAll(/^### `([a-z0-9_.]+)`$/gm)].map((m) => m[1]);
+  assert.deepEqual(documented.slice().sort(), types.slice().sort());
+
+  assert.equal(schema.properties.iss.const, conformance.issuer);
+  assert.deepEqual(schema.required.slice().sort(), Object.keys(conformance.claims).sort());
+  for (const urn of Object.keys(conformance.claims.events)) assert.ok(urn in events.properties, urn);
+
+  // Every accepted case of a known type carries the data its schema requires.
+  const required = (def) => (def.required || []).concat(def.$ref ? required(schema.$defs[def.$ref.slice('#/$defs/'.length)]) : []);
+  for (const c of conformance.cases) {
+    if (!c.event || !types.includes(c.event.type)) continue;
+    for (const k of required(schema.$defs[c.event.type])) assert.ok(k in c.event.data, `${c.name}: data.${k}`);
+  }
 });
 
 test('text files are ASCII, without stray control characters', () => {

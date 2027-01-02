@@ -1,5 +1,31 @@
 # Changelog
 
+## Lifecycle events (unreleased)
+
+Rante can send an app's own server signed lifecycle events: installed, consent updated, approval granted or extended,
+turned off or on, access added or removed, access policy changed, a person removed from the tenant, uninstalled, and
+the app's data at Rante closed, reopened, scheduled for deletion or deleted. Each is a Security Event Token (RFC 8417,
+ES256, `typ` `secevent+jwt`) pushed as RFC 8935 describes, to an endpoint the publisher registers on the listing's
+Events tab in the Rante Portal. See [docs/events.md](docs/events.md). The server SDKs verify them; `@rante/sdk` and
+`@rante/cli` do not change.
+
+### Docs, schema and conformance
+
+- `docs/events.md`: registering and verifying an endpoint, the request, the token and every claim, the checks in
+  order with their RFC 8935 error codes, answers, delivery (at least once, ordering and `seq`, retries, Resend), all
+  17 event types with their data, keys and rotation, and security notes.
+- `schema/events.schema.json`: a JSON Schema for the decoded token, with the data of each event type.
+- `conformance/events.json`: the verification cases every server SDK passes. Its test harness generates the keys
+  and serves them as a local JWKS.
+- `conformance/tokens.json`: two cases. An app token verifier refuses a token whose `typ` is `secevent+jwt`, with or
+  without `application/`, in any case; `docs/tokens.md` says so.
+- `docs/security.md`: a lifecycle events section.
+
+### Examples
+
+- `examples/events-receiver`: a walkthrough of a receiver (verify, the challenge, `202`, repeats, `400` with `err`)
+  that links to each server SDK's example at `/rante/events`.
+
 ## @rante/sdk 0.4.0 (unreleased)
 
 Error reports: an app tells Rante about its errors, and its publisher sees how often each one happens (counts only,
